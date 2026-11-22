@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import shutil
 import uuid
@@ -14,17 +15,17 @@ from pydantic import BaseModel, Field
 
 from lib.artifacts.artifact_activation import (
     active_artifact_currency_resolver,
-    forget_current_resource_artifact,
     register_current_resource_artifact,
 )
 from lib.artifacts.artifact_manifest import ArtifactBasisDescriptor, ArtifactKey, ArtifactStatus
 from lib.artifacts.formal_write import formal_write_transaction
 from lib.backends.text_backends.base import TextOutputTruncatedError
 from lib.generation.generation_queue import get_generation_queue
-from lib.infra.api_errors import BadGatewayError
+from lib.infra.api_errors import BadGatewayError, NotFoundError, UnprocessableError
 from lib.infra.async_thread import run_sync_transaction
 from lib.infra.path_safety import safe_join
 from lib.project.project_manager import get_project_manager
+from lib.prompts.reference_material_skill import select_reference_material_skill
 from lib.script.factory_episode import require_factory_script
 from lib.script.grid.keyframe_parser import (
     parse_scene_shots,
@@ -42,6 +43,12 @@ from server.services.shot_grid_config import (
     author_grid_cells,
     save_grid_config,
     save_grid_draft,
+    unconfirm_grid,
+)
+from server.services.shot_grid_model import (
+    project_video_backend,
+    reference_budget_problem,
+    resolve_shot_grid_model_budget,
 )
 from server.services.tasks.formal_image_commit import get_aspect_ratio
 
@@ -149,6 +156,11 @@ def get_shot_grid(project_name: str, script_file: str, shot_id: str, request: Re
     result["stale"] = shot is None or (
         grid.scene_revision is not None and grid.scene_revision != scene_revision_of(shot_scene_text(shot))
     )
+    # 视频生成只认脚本里的显式绑定：重切后旧宫格仍留在目录里，但已不绑定到当前分镜。
+    # 单独给出绑定状态，界面才能把「提示词改了、K 帧还能用」和「分镜重切、K 帧不可用」分开。
+    assets = shot.get("generated_assets") if isinstance(shot, dict) else None
+    binding = assets.get("shot_grid") if isinstance(assets, dict) else None
+    result["bound"] = isinstance(binding, dict) and binding.get("grid_id") == grid.id
     # 「过期」只回答一件事：这份上图还是不是按当前的输入出的。
     #
     # 产物比对只在宫格已确认时才做：确认会把合成图登记成这一镜的分镜图（``storyboards/<grid>/contact.png``），
@@ -167,6 +179,54 @@ def get_shot_grid(project_name: str, script_file: str, shot_id: str, request: Re
             f"{request.scope.get('root_path', '')}/api/v1/projects/{project_name}/shot-grids/{grid.id}/image"
         )
     return result
+
+
+@router.get("/video-model")
+async def get_shot_grid_video_model(project_name: str, script_file: str, shot_id: str):
+    """参考素材弹窗的目标视频模型与参考图预算。
+
+    K 帧与资产图共享每请求参考图名额；弹窗据此限制宫格规格，避免 K 帧把资产图
+    全部挤出请求。模型解析失败时返回 ``available=false`` 与问题码，参考素材仍按
+    通用口径生成。
+    """
+
+    project_manager = get_project_manager()
+    project_path = project_manager.get_project_path(project_name)
+    project = await asyncio.to_thread(project_manager.load_project, project_name)
+    script = await asyncio.to_thread(project_manager.load_script, project_name, script_file)
+    items, id_field, _, _, _ = get_storyboard_items(script)
+    shot = next((item for item in items if str(item.get(id_field, "")) == shot_id), None)
+    if shot is None:
+        raise NotFoundError("shot_grid_shot_missing")
+    budget = await resolve_shot_grid_model_budget(project=project, project_path=project_path, item=shot)
+    grid = ShotGridManager(project_path).find(script_file=script_file, shot_id=shot_id, items=items, id_field=id_field)
+    model = budget.model
+    provider_id, model_id = project_video_backend(project)
+    if model is not None:
+        provider_id, model_id = model.provider_id, model.model_id
+    skill = await asyncio.to_thread(
+        select_reference_material_skill,
+        project_path,
+        provider_id=provider_id or None,
+        model_id=model_id or None,
+    )
+    return {
+        "available": model is not None,
+        "video_backend": model.backend if model is not None else None,
+        "label": model.label if model is not None else None,
+        "max_reference_images": model.max_reference_images if model is not None else None,
+        "asset_count": model.asset_count if model is not None else 0,
+        "max_cells": model.max_cells if model is not None else None,
+        "grid_video_backend": grid.video_backend if grid is not None else None,
+        "model_changed": bool(
+            grid is not None and grid.video_backend and model is not None and grid.video_backend != model.backend
+        ),
+        "reference_skill": skill.rel_path,
+        "reference_skill_id": skill.rule_id or "default",
+        "reference_skill_label": skill.label,
+        "skill_changed": bool(grid is not None and grid.reference_skill and grid.reference_skill != skill.rel_path),
+        "problem": budget.problem.code if budget.problem is not None else None,
+    }
 
 
 @router.get("/{grid_id}")
@@ -245,19 +305,25 @@ async def generate_shot_grid(project_name: str, script_file: str, shot_id: str, 
     project_manager = get_project_manager()
     project_path = project_manager.get_project_path(project_name)
     manager = ShotGridManager(project_path)
-    grid = manager.find(script_file=script_file, shot_id=shot_id)
+    script = project_manager.load_script(project_name, script_file)
+    items, id_field, _, _, _ = get_storyboard_items(script)
+    # 与取消确认、工作流共用选择器：重新生成会留下 confirmed 历史快照，按最新文件取会重跑错记录。
+    grid = manager.find(script_file=script_file, shot_id=shot_id, items=items, id_field=id_field)
     if grid is None:
         raise HTTPException(status_code=404, detail=t("shot_grid_missing"))
-    script = project_manager.load_script(project_name, script_file)
-    require_factory_script(project_path, project_manager.load_project(project_name), script, grid.episode)
+    project = project_manager.load_project(project_name)
+    require_factory_script(project_path, project, script, grid.episode)
     if grid.status == "generating":
         return {"task_id": grid.task_id, "status": grid.status}
 
     # 单分镜与批量统一：当前分镜提示词是画面来源，历史逐格 prompt 不再覆盖它。
-    items, id_field, _, _, _ = get_storyboard_items(script)
     shot = next((item for item in items if str(item.get(id_field, "")) == shot_id), None)
     if shot is None:
         raise HTTPException(status_code=404, detail=t("shot_grid_shot_missing"))
+    # K 帧与资产图共享每请求参考图名额：超出上限时资产图会被裁掉，先按目标模型拦下。
+    budget = await resolve_shot_grid_model_budget(project=project, project_path=project_path, item=shot)
+    if budget.model is not None and (problem := reference_budget_problem(budget.model, grid.rows * grid.cols)):
+        raise UnprocessableError("shot_grid_reference_budget_exceeded").with_diagnostic(problem)
     scene_text = shot_scene_text(shot)
     if not scene_text.strip():
         raise HTTPException(status_code=400, detail=t("shot_grid_scene_missing"))
@@ -279,6 +345,7 @@ async def generate_shot_grid(project_name: str, script_file: str, shot_id: str, 
             manager.save(snapshot)
 
     grid.cells = shot_grid_cells(frames, grid.rows, grid.cols)
+    grid.video_backend = budget.model.backend if budget.model is not None else None
     grid.composite_path = None
     grid.image_basis = None
     grid.error_message = None
@@ -423,51 +490,12 @@ def confirm_shot_grid(project_name: str, grid_id: str, request: Request, t: Tran
 
 @router.post("/{grid_id}/unconfirm")
 def unconfirm_shot_grid(project_name: str, grid_id: str, request: Request, t: Translator):
-    """解除确认和当前分镜绑定，保留图片供查看、再次确认或重做。"""
+    """解除确认和当前分镜绑定，保留图片供查看、再次确认或重做。
+
+    判定在 ``server.services.shot_grid_config.unconfirm_grid``：Agent 的 ``unconfirm_shot_grid``
+    工具走同一份实现，两处「谁能解锁」不会分叉。
+    """
+
     project_manager = get_project_manager()
-    project_path = project_manager.get_project_path(project_name)
-    manager = ShotGridManager(project_path)
-    grid = manager.get(grid_id)
-    if grid is None:
-        raise HTTPException(status_code=404, detail=t("shot_grid_missing"))
-    if grid.status in _GENERATING_STATUSES:
-        raise HTTPException(status_code=409, detail=t("shot_grid_busy"))
-    if grid.status != "confirmed":
-        return {"success": True, "grid": get_shot_grid(project_name, grid.script_file, grid.shot_id, request)}
-
-    def mark_unconfirmed(current: ShotGrid):
-        if current.to_dict() != grid.to_dict():
-            raise HTTPException(status_code=409, detail=t("shot_grid_busy"))
-        current.status = "completed"
-        current.confirmed_at = None
-        current.updated_at = datetime.now(UTC).isoformat()
-        for cell in current.cells:
-            cell.confirmed = False
-
-    def unbind():
-        removed_binding: list[bool] = []
-
-        def forget(_script_path):
-            if removed_binding:
-                forget_current_resource_artifact(
-                    project_path, resource_type="storyboards", resource_id=grid.shot_id, script_file=grid.script_file
-                )
-
-        with project_manager.locked_script(project_name, grid.script_file, validate=False, on_commit=forget) as script:
-            items, id_field, _, _, _ = get_storyboard_items(script)
-            shot = next((item for item in items if str(item.get(id_field, "")) == grid.shot_id), None)
-            if shot is None:
-                raise HTTPException(status_code=404, detail=t("shot_grid_shot_missing"))
-            assets = shot.setdefault("generated_assets", {})
-            binding = assets.get("shot_grid", {})
-            if binding.get("grid_id") and binding.get("grid_id") != grid_id:
-                raise HTTPException(status_code=409, detail=t("shot_grid_busy"))
-            if binding.get("grid_id") == grid_id:
-                assets.pop("shot_grid", None)
-                if assets.get("storyboard_image") == grid.composite_path:
-                    assets.pop("storyboard_image", None)
-                    removed_binding.append(True)
-            project_manager.update_scene_status(shot)
-
-    manager.update_formal(grid_id, mark_unconfirmed, on_commit=unbind)
+    grid = unconfirm_grid(project_manager, project_name, grid_id=grid_id)
     return {"success": True, "grid": get_shot_grid(project_name, grid.script_file, grid.shot_id, request)}

@@ -24,6 +24,7 @@ import httpx
 from arcreel_market_core.video_backend_contract import ProviderResponseStage
 from lib.backends.backend_runtime import (
     request_with_scoped_credentials,
+    should_retry_poll,
     should_retry_submit,
     submit_post,
 )
@@ -122,6 +123,13 @@ class RunningHubAccount:
     api_type: str | None
 
 
+def _error_detail(exc: Exception) -> str:
+    """网络异常常没有 message（如 ConnectError）；用类型名兜底，避免错误详情为空。"""
+
+    detail = str(exc).strip()
+    return detail or type(exc).__name__
+
+
 def _body_or_text(response: httpx.Response) -> object:
     try:
         return response.json()
@@ -184,7 +192,7 @@ class RunningHubClient:
         except httpx.HTTPStatusError as exc:
             raise self._status_error(exc) from None
         except (httpx.HTTPError, ValueError) as exc:
-            raise RunningHubError(TASK_FAILED, detail=str(exc)) from exc
+            raise RunningHubError(TASK_FAILED, detail=_error_detail(exc)) from exc
         body = _as_mapping(payload) or {}
         code = _positive_int(body.get("code"))
         if code != _CODE_SUCCESS:
@@ -209,21 +217,25 @@ class RunningHubClient:
         except OSError as exc:
             raise RunningHubError(UPLOAD_FAILED, detail=str(exc)) from exc
         try:
-            response = await request_with_scoped_credentials(
-                http,
-                "POST",
-                self._url(_UPLOAD_PATH),
-                headers=self._headers(),
-                json=None,
-                auth_query=None,
-                files={"file": (filename, payload, _mime_of(path))},
+            response = await retry_async(
+                lambda: request_with_scoped_credentials(
+                    http,
+                    "POST",
+                    self._url(_UPLOAD_PATH),
+                    headers=self._headers(),
+                    json=None,
+                    auth_query=None,
+                    files={"file": (filename, payload, _mime_of(path))},
+                ),
+                # 连接建立失败 / TLS 握手超时是瞬态网络问题；上传文件本身可重试。
+                retry_if=lambda exc: isinstance(exc, (httpx.NetworkError, httpx.TimeoutException)),
             )
             response.raise_for_status()
             body = _body_or_text(response)
         except httpx.HTTPStatusError as exc:
             raise self._status_error(exc) from None
         except (httpx.HTTPError, ValueError) as exc:
-            raise RunningHubError(UPLOAD_FAILED, detail=str(exc)) from exc
+            raise RunningHubError(UPLOAD_FAILED, detail=_error_detail(exc)) from exc
         mapping = _as_mapping(body) or {}
         code = _positive_int(mapping.get("code"))
         if code != _CODE_SUCCESS:
@@ -304,9 +316,16 @@ class RunningHubClient:
             response.raise_for_status()
             payload = _body_or_text(response)
         except httpx.HTTPStatusError as exc:
+            # 5xx / 429 / 404 是轮询阶段的瞬态状态；交给 poll_with_retry 的失败预算。
+            if should_retry_poll(exc):
+                raise
             raise self._status_error(exc) from None
-        except (httpx.HTTPError, ValueError) as exc:
-            raise RunningHubError(TASK_FAILED, detail=str(exc)) from exc
+        except httpx.RequestError:
+            # 连接失败 / 超时是瞬态问题；交给 poll_with_retry 的 should_retry_poll
+            # 在失败预算内继续轮询，不能把一次网络抖动当成远端任务失败。
+            raise
+        except ValueError as exc:
+            raise RunningHubError(TASK_FAILED, detail=_error_detail(exc)) from exc
         mapping = _as_mapping(payload)
         if mapping is None:
             raise RunningHubError(TASK_FAILED, detail="outputs response was not JSON")
@@ -357,7 +376,7 @@ class RunningHubClient:
         except httpx.HTTPStatusError as exc:
             raise self._status_error(exc) from None
         except (httpx.HTTPError, ValueError) as exc:
-            raise RunningHubError(TASK_FAILED, detail=str(exc)) from exc
+            raise RunningHubError(TASK_FAILED, detail=_error_detail(exc)) from exc
         mapping = _as_mapping(payload) or {}
         code = _positive_int(mapping.get("code"))
         if code != _CODE_SUCCESS:

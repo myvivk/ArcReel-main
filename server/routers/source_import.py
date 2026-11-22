@@ -58,8 +58,9 @@ async def import_episode_source(
 ) -> dict[str, object]:
     """把本集原文改写为工厂单集格式剧本并落盘。
 
-    结构校验失败 422 且不落盘；机检 FAIL 先返修一次，仍失败则落盘并在 ``quality_warnings`` 回带。
-    源稿/原文 revision 与提交前不一致时 409，避免覆盖并发写入。
+    只生成一次；结构问题与红果节奏机检结果都作为 ``quality_warnings`` 随稿回带，
+    不阻断落盘（校验细节留到分镜提示词阶段处理）。源稿/原文 revision 与提交前不一致时 409。
+
     """
 
     with project_change_source("webui"):

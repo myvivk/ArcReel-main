@@ -201,12 +201,12 @@ export function MediaCard({
           className={
             aspectRatio === "16:9"
               ? "w-full overflow-hidden rounded-lg ring-1 ring-border"
-              : "w-full max-w-[450px] overflow-hidden rounded-lg ring-1 ring-border"
+              : "mx-auto w-fit overflow-hidden rounded-lg ring-1 ring-border"
           }
         >
           <AspectFrame
             ratio={aspectRatio}
-            className={aspectRatio === "16:9" ? "w-full" : "h-[265px] w-full max-w-[450px]"}
+            className={aspectRatio === "16:9" ? "w-full" : "h-[min(55vh,480px)] w-auto max-w-full"}
           >
             {previewVersion.presentation_available === true ? (
               <PresentationPlayer
@@ -250,12 +250,12 @@ export function MediaCard({
             className={
               aspectRatio === "16:9"
                 ? "w-full overflow-hidden rounded-lg ring-1 ring-border"
-                : "w-full max-w-[450px] overflow-hidden rounded-lg ring-1 ring-border"
+                : "mx-auto w-fit overflow-hidden rounded-lg ring-1 ring-border"
             }
           >
             <AspectFrame
               ratio={aspectRatio}
-              className={aspectRatio === "16:9" ? "w-full" : "h-[265px] w-full max-w-[450px]"}
+              className={aspectRatio === "16:9" ? "w-full" : "h-[min(55vh,480px)] w-auto max-w-full"}
             >
               <PresentationPlayer
                 key={`${segmentId}:${assetFp ?? "current"}`}
@@ -269,7 +269,10 @@ export function MediaCard({
           </div>
         )
       ) : (
-        <AspectFrame ratio={aspectRatio}>
+        <AspectFrame
+          ratio={aspectRatio}
+          className={aspectRatio === "16:9" ? "w-full" : "mx-auto h-[min(55vh,480px)] w-auto max-w-full"}
+        >
           <div
             className="flex size-full flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/30 text-muted-foreground"
             aria-busy={generating}

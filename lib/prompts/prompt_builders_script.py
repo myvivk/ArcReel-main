@@ -1,8 +1,10 @@
 """Visual prompt authoring for factory storyboards."""
 
+import math
 from collections.abc import Mapping
 
 from lib.prompts.prompt_templates.builtin import builtin_templates
+from lib.speech.speech_rate import estimate_spoken_seconds, project_speech_rate_override
 
 # ---------------------------------------------------------------------------
 # 两段式分层文案（见 ADR 0041）：script_plan（normalize）= 内容、prompt_authoring（drama）= 视觉。
@@ -29,6 +31,9 @@ def _neutralize_tags(value: str) -> str:
 def render_drama_content_for_prompt_authoring(
     content_scenes: list,
     previous_prompts: Mapping[str, str] | None = None,
+    *,
+    project: Mapping[str, object] | None = None,
+    neighbor_context: Mapping[str, str] | None = None,
 ) -> str:
     """把已定稿的分镜产物渲染为 prompt_authoring 视觉生成的输入块（每分镜一段）。
 
@@ -49,13 +54,23 @@ def render_drama_content_for_prompt_authoring(
     """
     if not content_scenes:
         return "（无分镜内容）"
+    language = (project or {}).get("source_language")
+    language = language if isinstance(language, str) else None
+    override = project_speech_rate_override(project)
     blocks: list[str] = []
     for scene in content_scenes:
         if not isinstance(scene, dict):
             continue
         sid = _neutralize_tags(str(scene.get("scene_id") or "?"))
         duration = scene.get("duration_seconds")
-        header = f"### {sid}" + (f"（时长 {duration} 秒）" if duration else "")
+        raw_utterances = scene.get("utterances")
+        utterances = raw_utterances if isinstance(raw_utterances, list) else []
+        header_bits: list[str] = []
+        if duration:
+            header_bits.append(f"时长 {duration} 秒")
+        if utterances:
+            header_bits.append(f"台词驱动 {len(utterances)} 句")
+        header = f"### {sid}" + (f"（{'｜'.join(header_bits)}）" if header_bits else "")
         lines = [header]
         raw_chars = scene.get("characters_in_scene")
         raw_scenes_ref = scene.get("scenes")
@@ -71,20 +86,53 @@ def render_drama_content_for_prompt_authoring(
         raw_scene_desc = scene.get("scene_description")
         if raw_scene_desc:
             scene_desc = _neutralize_tags(str(raw_scene_desc)).replace("\n", "\n  ")
-            lines.append(f"视觉改编：{scene_desc}")
-        raw_utterances = scene.get("utterances")
-        utterances = raw_utterances if isinstance(raw_utterances, list) else []
+            if utterances:
+                lines.append(
+                    f"视觉改编（保留原文关键动作、因果顺序与完成状态；合并重复描述，不机械删减为固定动作数）：{scene_desc}"
+                )
+            else:
+                lines.append(f"视觉改编：{scene_desc}")
         if utterances:
-            lines.append("口播：")
-            for u in utterances:
+            lines.append("口播（逐句编号只用于编写核对，不复制进视觉正文）：")
+            for utterance_index, u in enumerate(utterances):
                 if not isinstance(u, dict):
                     continue
                 text = _neutralize_tags(str(u.get("text") or "")).replace("\n", "\n    ")
+                at = u.get("at")
+                stamp = f"（{at:g} 秒）" if isinstance(at, (int, float)) else ""
                 if u.get("kind") == "dialogue":
                     speaker = _neutralize_tags(str(u.get("speaker") or ""))
-                    lines.append(f"  - [台词] {speaker}：{text}")
+                    variant = u.get("speaker_variant")
+                    if isinstance(variant, str) and variant.strip():
+                        speaker = f"{speaker}（{_neutralize_tags(variant.strip())}）"
+                    delivery = "角色画外音，不做说话口型" if u.get("off_screen") is True else "台词"
+                    lines.append(f"  - 第 {utterance_index + 1} 句 [{delivery}] {speaker}{stamp}：{text}")
                 else:
-                    lines.append(f"  - [画外音] {text}")
+                    lines.append(f"  - 第 {utterance_index + 1} 句 [画外音]{stamp}：{text}")
+                spoken_text = u.get("text")
+                at = u.get("at")
+                if (
+                    isinstance(spoken_text, str)
+                    and isinstance(at, (int, float))
+                    and not isinstance(at, bool)
+                    and math.isfinite(at)
+                    and at >= 0
+                ):
+                    needed = estimate_spoken_seconds(spoken_text, language, override)
+                    end = at + needed
+                    next_entry = utterances[utterance_index + 1] if utterance_index + 1 < len(utterances) else None
+                    boundary = next_entry.get("at") if isinstance(next_entry, dict) else duration
+                    budget = f"    配时参考（估算，非校验）：需 {needed:.2f} 秒，预计结束 {end:.2f} 秒"
+                    if (
+                        isinstance(boundary, (int, float))
+                        and not isinstance(boundary, bool)
+                        and math.isfinite(boundary)
+                    ):
+                        gap = boundary - end
+                        budget += f"；距下一句或片尾 {gap:+.2f} 秒"
+                        if gap < 0:
+                            budget += "（预算交叠，不擅改起点、删句或加速；镜头可承接尚未说完的声音）"
+                    lines.append(budget)
         source_text = scene.get("source_text")
         if source_text:
             source_block = _neutralize_tags(str(source_text)).replace("\n", "\n  ")
@@ -93,6 +141,9 @@ def render_drama_content_for_prompt_authoring(
         if previous:
             previous_text = _neutralize_tags(previous).replace("\n", " ")
             lines.append(f"上一分镜末镜（只读承接，不得照抄）：{previous_text}")
+        neighbor = (neighbor_context or {}).get(str(scene.get("scene_id") or ""))
+        if neighbor:
+            lines.append("前后接缝上下文（只读）：\n" + _neutralize_tags(neighbor))
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -104,26 +155,44 @@ def render_video_model_brief(
     model_id: str,
     durations: list[int] | None = None,
 ) -> str:
-    """写作侧 prompt 的「目标视频模型」块：只给模型身份与时长硬事实。
+    """写作侧 prompt 的「目标视频模型」块：只给模型身份、时长与组装事实。
 
-    ``spec.writing_guide`` 是**视频组装阶段**的最终请求格式（H3 的 ``[Shot N]`` / ``At`` /
-    ``<Picture N>`` / ``<d>`` 等），不能喂给写作模型，否则台词和包装会被提前写进
-    ``image_prompt``，与 ``utterances`` 注入重复。
+    写作规则由项目内的分镜提示词编写 skill 负责；这里只保留目标模型的方言事实，
+    避免与项目 skill 重复或互相打架。
     """
 
-    label = str(getattr(spec, "label", "") or model_id)
+    # generic spec 的 label 是「通用」；对自定义供应商模型要显示用户给的模型名，
+    # 否则写作者只看到「通用」，不知道自己在给参考图生视频-2 这类专用模型写。
+    label = str(getattr(spec, "label", "") or "")
+    if not label or getattr(spec, "key", "") == "generic":
+        label = model_id
     lines = [f"本次提示词写给 {label}（{provider_id}/{model_id}），不是通用口径。"]
     if durations:
         lines.append(
             f"- 可用时长档位：{'、'.join(str(value) for value in durations)} 秒；按分镜 duration_seconds 拆段。"
         )
     lines.append(
-        "- 写作阶段只写 action 变化与运镜；台词/画外音由 utterances 在视频组装阶段注入，"
-        "正文不要写台词、(S1) 说话人编号、<d> 标签、<Picture N>、At/cut、overall_soundscape 或 Dialogue 段。"
+        "- 台词/画外音由 utterances 在视频组装阶段注入；正文不要写台词、(S1) 说话人编号、"
+        "<d> 标签、<Picture N>、At/cut、overall_soundscape 或 Dialogue 段。"
+        "每个连续时间段单独一行；具体写法以项目内的分镜提示词编写 skill 为准。"
     )
-    lines.append(
-        "- 正文引用资产写 @资产名（如 @沈昭），不要自己写「图1」；参考图模式下系统会把资产名渲染成「名称图N」。"
-    )
+    if getattr(getattr(spec, "reference", None), "style", "") == "pictures":
+        lines.append(
+            "- 正文引用资产写 @资产名（如 @沈昭），不要自己写 <Subject N> / <Picture N>；"
+            "系统会按资产图的顺序把 @资产名 替换成 <Subject N>。"
+        )
+    else:
+        lines.append(
+            "- 正文引用资产写 @资产名（如 @沈昭），不要自己写「图1」；参考图模式下系统会把资产名渲染成「名称图N」。"
+        )
+    language = str(getattr(spec, "authoring_language", "") or "").strip()
+    if language.casefold().startswith("en"):
+        lines.append(
+            "- 写作语言：image_prompt.scene 的正文用英文书写（目标模型官方要求）；"
+            "台词、歌词与画面可见文字保留原语言，台词仍由 utterances 注入。"
+        )
+    if guide := str(getattr(spec, "authoring_guide", "") or "").strip():
+        lines.append(f"- {guide}")
     return "\n".join(lines)
 
 
@@ -136,6 +205,7 @@ def build_drama_prompt(
     target_language: str = "中文",
     instructions: str | None = None,
     model_facts: str | None = None,
+    project_skill: str = "",
 ) -> str:
     """构建剧情演绎 prompt_authoring（视觉层）prompt。
 
@@ -159,4 +229,5 @@ def build_drama_prompt(
         target_language=target_language,
         instructions=instructions,
         model_facts=model_facts,
+        project_skill=project_skill,
     )

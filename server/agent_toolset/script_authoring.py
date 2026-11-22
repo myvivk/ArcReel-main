@@ -16,9 +16,11 @@ from server.tool_runtime import (
     GenerateEpisodeScriptRequest,
     IngestShortDramaArtifactsRequest,
     PlanShortDramaStoryboardsRequest,
+    RewriteSourceEpisodeRequest,
     generate_episode_script,
     ingest_short_drama_artifacts_tool,
     plan_short_drama_storyboards,
+    rewrite_source_episode,
 )
 
 _TEXT_GENERATION = "text_generation"
@@ -41,12 +43,32 @@ GENERATE_EPISODE_SCRIPT = ToolDeclaration(
         "rewrite=true 显式重写点名条目的 image_prompt；"
         "覆盖已有提示词时返回 prompt_overwrite_required 与丢失清单，用户同意后将 revision 作为 overwrite_revision 重试。"
         "工厂正文、台词、备注、尾帧和已生成产物保留。"
+        "默认用 entry_ids 一次只写一条；整批一次写完容易撞上文本模型的输出上限。"
         "dry_run=true 时直接返回 prompt，不提交生成任务。" + TEXT_OUTPUT_TRUNCATED_NOTE
     ),
     request_model=GenerateEpisodeScriptRequest,
     migration=BLOCKED,
     domain_key=_TEXT_GENERATION,
     handler=generate_episode_script,
+    long_task=True,
+    projection=_text_generation_structured,
+)
+
+REWRITE_SOURCE_EPISODE = ToolDeclaration(
+    name="rewrite_source_episode",
+    description=(
+        "按本集已保存的原文与项目内的「原文改剧本」skill 重写剧本，与网页「重新导入」是同一个实现。"
+        "写作规则只读取项目内的 .claude/skills/rewrite-source-episode/references/writing-rules.md；"
+        "修改该文件后下一次生成立即生效，不要在提示词或代码里另写一份规则。"
+        "原文从服务端读取，不接受调用方传入正文；要改原文请先让用户在原文视图保存。"
+        "结构问题与机检结果作为告警随稿回带；本集已有分镜图或视频时，重新生成会让它们过期，"
+        "先向用户说明并用 confirm_artifacts=true 重试。"
+        "长任务：等到终态后返回落盘路径、revision 与仍存在的告警。"
+    ),
+    request_model=RewriteSourceEpisodeRequest,
+    migration=BLOCKED,
+    domain_key=_TEXT_GENERATION,
+    handler=rewrite_source_episode,
     long_task=True,
     projection=_text_generation_structured,
 )
@@ -106,6 +128,7 @@ PLAN_SHORT_DRAMA_STORYBOARDS = ToolDeclaration(
 
 SCRIPT_AUTHORING_TOOLS = (
     GENERATE_EPISODE_SCRIPT,
+    REWRITE_SOURCE_EPISODE,
     INGEST_SHORT_DRAMA_ARTIFACTS,
     PLAN_SHORT_DRAMA_STORYBOARDS,
     GENERATE_SHORT_DRAMA_FACTORY,
@@ -115,5 +138,6 @@ __all__ = [
     "GENERATE_EPISODE_SCRIPT",
     "INGEST_SHORT_DRAMA_ARTIFACTS",
     "PLAN_SHORT_DRAMA_STORYBOARDS",
+    "REWRITE_SOURCE_EPISODE",
     "SCRIPT_AUTHORING_TOOLS",
 ]

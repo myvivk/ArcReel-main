@@ -486,6 +486,10 @@ class Utterance(BaseModel):
     kind: UtteranceKind = Field(description="发声类型：dialogue=带角色归属的角色发声、voiceover=无角色归属的叙述旁白")
     speaker: str | None = Field(default=None, description="说话角色名；dialogue 必填非空、voiceover 必须为 null")
     text: str = Field(description="发声内容原文，逐字保留")
+    speaker_variant: str | None = Field(
+        default=None,
+        description="群体资产中原文明示的发声个体标识；speaker 仍引用登记资产，缺省沿用原说话人身份",
+    )
     at: float | None = Field(
         default=None,
         ge=0,
@@ -495,6 +499,13 @@ class Utterance(BaseModel):
         default=None,
         ge=1,
         description="台词所在分镜段号（1 起，对应 action 的 0-3秒/3-6秒 分段）；与 at 二选一",
+    )
+    off_screen: bool = Field(
+        default=False,
+        description=(
+            "台词是否为画外发声（角色不在画面里或不出镜）。不影响声音归属与交付方式，"
+            "只让视频提示词把这句话标成 off-screen，避免模型给画面外的角色做口型"
+        ),
     )
 
     @model_validator(mode="before")
@@ -625,6 +636,14 @@ class DramaScene(BaseModel):
     # 待编写：视觉层尚未补出。不带视觉层的新增条目置位，提示词编写写回或手写齐视觉层时清除；
     # 对 LLM 隐藏，不在任何 PATCH 白名单内。落盘只在置位时出现。
     pending_authoring: SkipJsonSchema[bool] = Field(default=False, description="该条目待编写")
+    # 自定义创作工作台的镜头字段：标题 / 景别 / 运镜。只由该工作台写入，AI 链路不读取；
+    # 缺省空串，存量剧本不受影响。
+    title: SkipJsonSchema[str] = Field(default="", description="镜头标题（自定义创作）")
+    shot_size: SkipJsonSchema[str] = Field(default="", description="景别（自定义创作）")
+    camera_motion: SkipJsonSchema[str] = Field(default="", description="运镜（自定义创作）")
+    # 单帧画面提示词：只用于生成分镜图；为空时从视频提示词第一段派生，避免把整段
+    # 多镜头时间线交给图像模型画成联系表。
+    custom_image_prompt: SkipJsonSchema[str] = Field(default="", description="单帧画面提示词（自定义创作）")
 
 
 class DramaEpisodeScript(BaseModel):

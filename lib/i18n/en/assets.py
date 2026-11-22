@@ -44,4 +44,8 @@ MESSAGES = {
     "voice_label_dashscope_bella": "Bella — Cute little girl voice",
     "voice_label_dashscope_eldric_sage": "Eldric Sage — Wise elder (male)",
     "voice_label_dashscope_vincent": "Vincent — Raspy and seasoned (male)",
+    "voice_label_runninghub_male_deep": "Middle-aged male — Deep, husky, deliberate",
+    "voice_label_runninghub_female_soft": "Young female — Soft and natural",
+    "voice_label_runninghub_male_bright": "Young male — Bright and clear",
+    "voice_label_runninghub_narrator": "Documentary narrator — Calm and neutral",
 }

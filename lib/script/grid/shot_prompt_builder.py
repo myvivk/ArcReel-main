@@ -24,6 +24,7 @@ from lib.prompts.reference_image_numbering import (
     render_reference_mentions,
 )
 from lib.script.grid.keyframe_parser import ShotFrame
+from lib.script.grid.keyframe_selection import selected_shot_indices
 from lib.script.grid.layout import grid_aspect_ratio_for, panel_aspect_ratio_for
 from lib.script.grid.shot_models import ShotGridCell
 
@@ -39,24 +40,12 @@ def _select_keyframes(frames: Sequence[ShotFrame], count: int) -> list[ShotFrame
     把两镜的话拼进同一格，出图必然画成两帧的混合体（ADR 0098「一格一瞬间」）。
     """
 
-    if count <= 1:
-        return [frames[0]]
-    picked: dict[int, ShotFrame] = {0: frames[0], len(frames) - 1: frames[-1]}
-    for index in (i for i, frame in enumerate(frames) if frame.keyframe and 0 < i < len(frames) - 1):
-        if len(picked) >= count:
-            break
-        picked[index] = frames[index]
-    if len(picked) < count:
-        rest = [i for i in range(len(frames)) if i not in picked]
-        need = count - len(picked)
-        if rest:
-            step = len(rest) / need
-            for slot in range(need):
-                index = rest[min(int(slot * step), len(rest) - 1)]
-                picked.setdefault(index, frames[index])
-    ordered = [picked[index] for index in sorted(picked)][:count]
+    priorities = [index for index, frame in enumerate(frames) if frame.keyframe]
+    ordered = [frames[index] for index in selected_shot_indices(len(frames), count, priorities)]
     return [
-        ShotFrame(number=index + 1, shot_size=frame.shot_size, text=frame.text, keyframe=frame.keyframe)
+        ShotFrame(
+            number=index + 1, shot_size=frame.shot_size, text=frame.text, keyframe=frame.keyframe, span=frame.span
+        )
         for index, frame in enumerate(ordered)
     ]
 
@@ -169,6 +158,9 @@ def build_shot_grid_prompt(
     style_description: str = "",
     scene_opening: str = "",
     scene: str = "",
+    model_facts: str | None = None,
+    reference_skill: str | None = None,
+    anchor_cells: Sequence[ShotFrame] = (),
     references: Sequence[ReferenceImageSlot] = (),
 ) -> str:
     """渲染单分镜宫格的最终提示词（四段式，``storyboard/shot_grid`` 模版）。
@@ -180,6 +172,9 @@ def build_shot_grid_prompt(
         style / style_description: 项目画风与画风描述。
         scene_opening: 分镜提示词 scene 的导语段，作为跨格基调进「风格与锚点」。
         scene: 完整分镜提示词；提供时由生图模型直接选取关键瞬间，cells 仅用于旧调用兼容。
+        model_facts: 目标视频模型的参考图口径；提供时约束 K 帧的取景与名额。
+        reference_skill: 项目内参考素材写作 skill 的出图规则；提供时优先于模板默认取景说明。
+        anchor_cells: 按时间段解析出的取景锚点；提供时优先按这些瞬间取格。
         references: 实际随请求发出的参考图，其位置即「图N」编号。
 
     Raises:
@@ -190,6 +185,15 @@ def build_shot_grid_prompt(
     resolved = resolve_grid_cells(cells, count)
     if not resolved:
         raise ValueError("宫格镜头提示词没有可用的逐格镜头文本")
+    # 锚点只取按时间段解析出的原序列；不足格数时由 resolve_grid_cells 补出的延续格不算锚点。
+    anchors = [
+        {
+            "number": frame.number,
+            "shot_size": frame.shot_size,
+            "text": _render_cell_text(frame.text, references),
+        }
+        for frame in (resolve_grid_cells(anchor_cells, count) if anchor_cells else [])
+    ]
     grid_aspect_ratio = grid_aspect_ratio_for(rows, cols, canvas_ratio)
     return builtin_templates.render(
         "storyboard/shot_grid",
@@ -197,6 +201,9 @@ def build_shot_grid_prompt(
         rows=rows,
         cols=cols,
         cell_count=count,
+        model_facts=model_facts or None,
+        reference_skill=reference_skill or None,
+        anchors=anchors or None,
         grid_aspect_ratio=grid_aspect_ratio,
         panel_aspect_ratio=panel_aspect_ratio_for(grid_aspect_ratio, rows, cols),
         scene_opening=_render_cell_text(scene_opening, references) if scene_opening.strip() else None,

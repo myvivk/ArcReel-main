@@ -16,10 +16,13 @@ Manager = Annotated[ProjectManager, Depends(get_project_manager)]
 
 
 def _reject_source_import(project: dict[str, object]) -> None:
-    """导入原文项目没有故事规划工件与消费方；路由层直接 422，防地址栏直达。"""
+    """导入原文与自定义创作都没有故事规划工件与消费方；路由层直接 422，防地址栏直达。"""
 
-    if resolve_creation_mode(project) == "source_import":
+    mode = resolve_creation_mode(project)
+    if mode == "source_import":
         raise UnprocessableError("story_planning_unavailable_source_import")
+    if mode == "custom":
+        raise UnprocessableError("story_planning_unavailable_custom")
 
 
 @router.get("/projects/{project_name}/story-planning")

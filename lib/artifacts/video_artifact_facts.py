@@ -7,10 +7,11 @@ from dataclasses import dataclass
 from typing import Any, Self, cast
 
 from lib.artifacts.artifact_manifest import ArtifactBasis, ArtifactBasisDescriptor, compose_video_artifact_basis
+from lib.artifacts.version_manager import VersionManager
 from lib.infra.content_digest import CONTENT_DIGEST_RE, PREFIXED_DIGEST_RE, prefixed_canonical_json_digest
 from lib.infra.schema_guards import is_str
 from lib.project.asset_types import asset_name_comparison_key
-from lib.speech.speech_artifact_provenance import build_video_duration_basis
+from lib.speech.speech_artifact_provenance import build_video_duration_basis, speech_basis_carries_narration
 
 _SCHEMA_VERSION = 1
 _STORYBOARD_VISUAL_KIND = "artifact-visual/video-storyboard"
@@ -69,7 +70,14 @@ class VideoArtifactCurrencyFacts:
             ("duration_basis", self.duration_basis),
             ("video_basis", self.video_basis),
         ):
-            supported = {1, 2, 3} if field == "visual_basis" and value.kind == _STORYBOARD_VISUAL_KIND else {1}
+            if field == "visual_basis" and value.kind == _STORYBOARD_VISUAL_KIND:
+                # v4：视频只发资产图；v5：资产图 + 本镜已确认 K 帧。
+                supported = {1, 2, 3, 4, 5}
+            elif field == "speech_basis":
+                # v2 起旁白条目（speaker: null）一并进入视频声音依据。
+                supported = {1, 2}
+            else:
+                supported = {1}
             if value.kind_version not in supported:
                 raise ValueError(f"{field} must use the supported kind version")
         if self.visual_basis.kind not in {_STORYBOARD_VISUAL_KIND, _REFERENCE_VISUAL_KIND}:
@@ -183,7 +191,46 @@ class VideoArtifactCurrencyFacts:
         return facts
 
 
-__all__ = ["VIDEO_ARTIFACT_RESTORE_BLOCKER_FIELD", "VideoArtifactCurrencyFacts"]
+def video_record_carries_narration(record: Mapping[str, Any]) -> bool:
+    """这条视频版本记录对应的成片是否已由视频模型念出旁白。
+
+    读的是登记在版本记录里的产物依据（``artifact_video_currency``），不另存一位：读侧据此
+    判断该单元还需要不需要独立的 TTS 旁白配音。存量记录没有这份依据或解析不出时按「没有」
+    处理，于是行为退回这次改动之前的样子（旁白仍需 TTS / 后期配音）。
+    """
+
+    raw = record.get("artifact_video_currency")
+    if raw is None:
+        return False
+    try:
+        facts = VideoArtifactCurrencyFacts.from_dict(raw)
+    except (TypeError, ValueError):
+        return False
+    return speech_basis_carries_narration(facts.speech_basis)
+
+
+def current_video_carries_narration(versions: VersionManager, resource_type: str, resource_id: str) -> bool:
+    """current 版本的视频是否已经自带旁白；没有 current 版本或读不出记录时为 False。"""
+
+    try:
+        version = versions.get_current_version(resource_type, resource_id)
+        records = versions.get_versions(resource_type, resource_id).get("versions")
+    except (OSError, TypeError, ValueError):
+        return False
+    if version <= 0 or not isinstance(records, list):
+        return False
+    for record in records:
+        if isinstance(record, Mapping) and record.get("version") == version:
+            return video_record_carries_narration(record)
+    return False
+
+
+__all__ = [
+    "VIDEO_ARTIFACT_RESTORE_BLOCKER_FIELD",
+    "VideoArtifactCurrencyFacts",
+    "current_video_carries_narration",
+    "video_record_carries_narration",
+]
 
 
 def _basis_inputs(basis: ArtifactBasis) -> Mapping[str, Any]:
@@ -219,7 +266,7 @@ def _validate_visual_inputs(basis: ArtifactBasis) -> None:
         )
         frames = inputs["frames"]
         frames_valid = (
-            _storyboard_slots_valid(frames, inputs["resource_id"])
+            _storyboard_slots_valid(frames, inputs["resource_id"], allow_empty=basis.kind_version >= 4)
             if basis.kind_version >= 2
             else (
                 isinstance(frames, list)
@@ -282,8 +329,8 @@ def _reference_evidence_is_valid(value: object) -> bool:
     )
 
 
-def _storyboard_slots_valid(value: object, resource_id: object) -> bool:
-    if not isinstance(value, list) or not value:
+def _storyboard_slots_valid(value: object, resource_id: object, *, allow_empty: bool = False) -> bool:
+    if not isinstance(value, list) or (not value and not allow_empty):
         return False
     roles: list[str] = []
     keys: list[int] = []
@@ -325,12 +372,16 @@ def _storyboard_slots_valid(value: object, resource_id: object) -> bool:
                     return False
             if frame["resource_id"] == resource_id:
                 keys.append(key)
-        elif key is not None or frame["role"] != "start_image" or "grid" in frame:
+        # 普通分镜图既可以是首帧（start_image），也可以在参考图模式里作为 reference_image
+        # 下发（自定义创作没有宫格，分镜图就是参考图模式的当前画面）。
+        elif key is not None or frame["role"] not in {"start_image", "reference_image"} or "grid" in frame:
             return False
         if frame["kind"] != "asset_sheet" and frame["role"] != "start_image" and frame["resource_id"] != resource_id:
             return False
     # 参考图模式：所有帧都按 reference_image 按序下发，没有 start_image/end_image。
-    if roles and all(role == "reference_image" for role in roles):
+    if not roles:
+        return allow_empty
+    if all(role == "reference_image" for role in roles):
         return not keys or keys == list(range(len(keys)))
     return (
         roles[0] == "start_image"
@@ -344,11 +395,18 @@ def _storyboard_slots_valid(value: object, resource_id: object) -> bool:
 def _validate_speech_inputs(basis: ArtifactBasis) -> None:
     inputs = _basis_inputs(basis)
     mode = inputs.get("mode")
-    if mode in {"silent", "narrator_voiceover"}:
+    # kind_version 1 是「角色台词」或「旁白另走 TTS / 后期配音」的旧口径；版本 2 起旁白条目
+    # 以 ``speaker: null`` 一并进入依据（``include_narration``），因此两者共用同一套形状校验，
+    # 只是 v2 允许无说话人的条目，且 v2 的纯旁白单元 mode 仍是 narrator_voiceover。
+    if mode in {"silent", "narrator_voiceover"} and basis.kind_version < 2:
         if set(inputs) != {"mode"}:
             raise ValueError("non-character video speech basis has invalid canonical inputs")
         return
-    if mode != "character_speech" or set(inputs) != {"mode", "utterances", "voices"}:
+    if mode not in {"silent", "narrator_voiceover", "character_speech"} or set(inputs) != {
+        "mode",
+        "utterances",
+        "voices",
+    }:
         raise ValueError("video speech basis has invalid canonical inputs")
     utterances = inputs["utterances"]
     voices = inputs["voices"]
@@ -356,10 +414,15 @@ def _validate_speech_inputs(basis: ArtifactBasis) -> None:
         raise ValueError("character video speech basis requires utterances and voices")
     speaker_order: list[str] = []
     for utterance in utterances:
+        if not isinstance(utterance, Mapping) or set(utterance) != {"speaker", "text"}:
+            raise ValueError("character video speech utterance is not canonical")
+        if utterance["speaker"] is None:
+            # 旁白条目：只出现在 v2 依据里，没有说话人可挂声音。
+            if basis.kind_version < 2 or not _nonempty(utterance["text"]):
+                raise ValueError("narrator video speech utterance is not canonical")
+            continue
         if (
-            not isinstance(utterance, Mapping)
-            or set(utterance) != {"speaker", "text"}
-            or not _nonempty(utterance["speaker"])
+            not _nonempty(utterance["speaker"])
             or asset_name_comparison_key(utterance["speaker"]) != utterance["speaker"]
             or not _nonempty(utterance["text"])
         ):

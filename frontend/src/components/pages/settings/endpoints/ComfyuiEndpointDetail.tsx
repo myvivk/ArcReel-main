@@ -42,7 +42,14 @@ import { exportEndpointDefinition } from "./export-endpoint-definition";
 /** 自动包装原始 workflow 时写进 `meta.name` 的占位值，与服务端 `import_shapes.py` 同一个。 */
 export const COMFYUI_PLACEHOLDER_NAME = "ComfyUI workflow";
 
-const MEDIA_TYPES: readonly ComfyuiMediaType[] = ["video", "image"];
+const MEDIA_TYPES: readonly ComfyuiMediaType[] = ["video", "image", "audio"];
+
+/** 媒体类型 → 界面上的分组名。 */
+const MEDIA_TYPE_LABEL_KEYS: Record<ComfyuiMediaType, string> = {
+  video: "endpoint_video_group",
+  image: "endpoint_image_group",
+  audio: "endpoint_audio_group",
+};
 /** `auth` 节里的两张表，按渲染次序。 */
 const AUTH_SECTIONS = ["headers", "query"] as const;
 /** 「已保存」在保存栏上停留的时长，与 `useEditUnit` 一致。 */
@@ -320,9 +327,7 @@ export function ComfyuiEndpointDetail({
             <>
               <Badge variant="secondary">{t("ce_kind_comfyui")}</Badge>
               {definition.workflow_id && <Badge variant="secondary">{t("ce_rh_badge")}</Badge>}
-              <Badge variant="outline">
-                {t(definition.media_type === "image" ? "endpoint_image_group" : "endpoint_video_group")}
-              </Badge>
+              <Badge variant="outline">{t(MEDIA_TYPE_LABEL_KEYS[definition.media_type])}</Badge>
               {submissionBadge}
             </>
           }
@@ -479,7 +484,7 @@ export function ComfyuiEndpointDetail({
             >
               {MEDIA_TYPES.map((media) => (
                 <ToggleGroupItem key={media} value={media}>
-                  {t(media === "image" ? "endpoint_image_group" : "endpoint_video_group")}
+                  {t(MEDIA_TYPE_LABEL_KEYS[media])}
                 </ToggleGroupItem>
               ))}
             </ToggleGroup>
@@ -516,9 +521,12 @@ export function ComfyuiEndpointDetail({
           </ul>
         </Section>
 
-        <Section title={t("ce_cf_test_title")} description={t("ce_cf_test_desc")}>
-          <ComfyuiEndpointTestSection definition={draft} providers={providers} blocked={testRefused(blockers)} />
-        </Section>
+        {/* 端点测试的两张卡按视频/图像的请求形状渲染；音频端点的试听走配音任务，先在详情里不显示。 */}
+        {definition.media_type !== "audio" && (
+          <Section title={t("ce_cf_test_title")} description={t("ce_cf_test_desc")}>
+            <ComfyuiEndpointTestSection definition={draft} providers={providers} blocked={testRefused(blockers)} />
+          </Section>
+        )}
       </div>
     </DetailPane>
   );

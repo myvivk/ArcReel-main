@@ -96,7 +96,13 @@ import type {
   VideoCapabilities,
   EpisodeItemRef} from "@/types";
 
-import type { SaveShotGridDraftPayload, SaveShotGridPayload, ShotGridPlan, ShotGridVersion } from "@/types/shot-grid";
+import type {
+  SaveShotGridDraftPayload,
+  SaveShotGridPayload,
+  ShotGridPlan,
+  ShotGridVersion,
+  ShotGridVideoModelBudget,
+} from "@/types/shot-grid";
 import type { StoryboardScoreResponse, ReferenceReviewResponse, VideoReviewResponse } from "@/types/review";
 import type {
   PresentationReadModel,
@@ -161,6 +167,7 @@ import {
 import type {
   AgentProfileStatus,
   AssetDeletionPreview,
+  ScriptRewriteSkill,
   AssetRenameResult,
   AssistantEntriesStreamOptions,
   CreateProjectPayload,
@@ -168,6 +175,7 @@ import type {
   EpisodeScriptSnapshot,
   ProjectAssetType,
   ProjectEventStreamOptions,
+  PromptAuthoringSkillList,
   ScriptEditCommand,
   ShotUploadResult,
   SourceImportOriginal,
@@ -193,10 +201,13 @@ export {
 export type {
   AgentProfileStatus,
   AssetDeletionPreview,
+  ScriptRewriteSkill,
   AssetRenameResult,
   LoginResponse,
   ProjectAssetType,
   ProjectEventStreamOptions,
+  PromptAuthoringSkillEntry,
+  PromptAuthoringSkillList,
   SourceImportOriginal,
   SourceImportQualityWarning,
   SourceImportResult,
@@ -508,6 +519,114 @@ class API {
     return this.request(`/projects/${encodeURIComponent(name)}/agent-profile/reset`, {
       method: "POST",
     });
+  }
+
+  // ==================== 原文改剧本 Skill ====================
+
+  /** 读取项目唯一的原文改剧本 skill；服务端在每次生成前重新读取。 */
+  static async getScriptRewriteSkill(
+    name: string,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<ScriptRewriteSkill> {
+    return this.request(`/projects/${encodeURIComponent(name)}/script-rewrite-skill`, {
+      signal: options.signal,
+    });
+  }
+
+  /** 保存项目 skill；下一次生成立即生效。 */
+  static async saveScriptRewriteSkill(name: string, skill: string): Promise<ScriptRewriteSkill> {
+    return this.request(`/projects/${encodeURIComponent(name)}/script-rewrite-skill`, {
+      method: "PUT",
+      body: JSON.stringify({ skill }),
+    });
+  }
+
+  /** 恢复内置 profile 的默认 skill。 */
+  static async resetScriptRewriteSkill(name: string): Promise<ScriptRewriteSkill> {
+    return this.request(`/projects/${encodeURIComponent(name)}/script-rewrite-skill/reset`, {
+      method: "POST",
+    });
+  }
+
+  // ==================== 分镜提示词编写 Skill ====================
+
+  /** 列出项目内全部分镜提示词编写 skill：默认规则 + 各视频模型的专用规则。 */
+  static async getPromptAuthoringSkills(
+    name: string,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<PromptAuthoringSkillList> {
+    return this.request(`/projects/${encodeURIComponent(name)}/prompt-authoring-skills`, {
+      signal: options.signal,
+    });
+  }
+
+  /** 读取一份分镜提示词编写 skill；省略 skillId 时返回当前视频模型使用的那一份。 */
+  static async getPromptAuthoringSkill(
+    name: string,
+    options: { signal?: AbortSignal; skillId?: string } = {}
+  ): Promise<ScriptRewriteSkill> {
+    const query = options.skillId ? `?skill_id=${encodeURIComponent(options.skillId)}` : "";
+    return this.request(`/projects/${encodeURIComponent(name)}/prompt-authoring-skill${query}`, {
+      signal: options.signal,
+    });
+  }
+
+  /** 保存一份 skill；下一次编写立即生效。 */
+  static async savePromptAuthoringSkill(
+    name: string,
+    skill: string,
+    skillId?: string
+  ): Promise<ScriptRewriteSkill> {
+    const query = skillId ? `?skill_id=${encodeURIComponent(skillId)}` : "";
+    return this.request(`/projects/${encodeURIComponent(name)}/prompt-authoring-skill${query}`, {
+      method: "PUT",
+      body: JSON.stringify({ skill }),
+    });
+  }
+
+  /** 把一份 skill 恢复为内置 profile 版本。 */
+  static async resetPromptAuthoringSkill(
+    name: string,
+    skillId?: string
+  ): Promise<ScriptRewriteSkill> {
+    const query = skillId ? `?skill_id=${encodeURIComponent(skillId)}` : "";
+    return this.request(`/projects/${encodeURIComponent(name)}/prompt-authoring-skill/reset${query}`, {
+      method: "POST",
+    });
+  }
+
+  // ==================== 参考素材 Agent Skill ====================
+
+  /** 读取项目内的参考素材 skill 原文（generate-storyboard / review-reference-material）。 */
+  static async getAgentSkill(
+    name: string,
+    skillId: string,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<ScriptRewriteSkill> {
+    return this.request(
+      `/projects/${encodeURIComponent(name)}/agent-skills/${encodeURIComponent(skillId)}`,
+      { signal: options.signal }
+    );
+  }
+
+  /** 保存参考素材 skill；Agent 下一次读取时生效。 */
+  static async saveAgentSkill(
+    name: string,
+    skillId: string,
+    skill: string
+  ): Promise<ScriptRewriteSkill> {
+    return this.request(
+      `/projects/${encodeURIComponent(name)}/agent-skills/${encodeURIComponent(skillId)}`,
+      { method: "PUT", body: JSON.stringify({ skill }) }
+    );
+  }
+
+  /** 恢复参考素材 skill 的内置默认。 */
+  static async resetAgentSkill(name: string, skillId: string): Promise<ScriptRewriteSkill> {
+    return this.request(
+      `/projects/${encodeURIComponent(name)}/agent-skills/${encodeURIComponent(skillId)}/reset`,
+      { method: "POST" }
+    );
   }
 
   // ==================== Agent 记忆 ====================
@@ -1067,6 +1186,18 @@ class API {
 
   // ==================== 项目场景管理 ====================
 
+  /** 在项目里新建一个角色 / 场景 / 道具条目（自定义创作工作台的「新建资产」）。 */
+  static async addProjectAsset(
+    projectName: string,
+    assetType: ProjectAssetType,
+    payload: { name: string; description?: string },
+  ): Promise<SuccessResponse> {
+    return this.request(
+      `/projects/${encodeURIComponent(projectName)}/${ASSET_TYPE_PATH[assetType]}`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  }
+
   static async updateProjectScene(
     projectName: string,
     sceneName: string,
@@ -1213,10 +1344,16 @@ class API {
     projectName: string,
     itemId: string,
     scriptFile: string,
-    options?: { signal?: AbortSignal; videoBackend?: string; draft?: boolean },
+    options?: {
+      signal?: AbortSignal;
+      videoBackend?: string;
+      characterVoiceBinding?: "prompt" | "reference_audio";
+      draft?: boolean;
+    },
   ): Promise<ItemPromptPreview> {
     const params: Record<string, string> = { script_file: scriptFile };
     if (options?.videoBackend) params.video_backend = options.videoBackend;
+    if (options?.characterVoiceBinding) params.character_voice_binding = options.characterVoiceBinding;
     if (options?.draft) params.draft = "true";
     const query = new URLSearchParams(params).toString();
     return this.request(
@@ -1798,6 +1935,8 @@ class API {
     provider_id: string | null;
     model: string | null;
     voices: { id: string; label: string }[];
+    /** preset：voice 是音色目录 id；description：voice 是一段自然语言音色描述。 */
+    voice_mode: "preset" | "description";
   }> {
     return this.request(`/projects/${encodeURIComponent(projectName)}/audio-backend/voices`, {
       signal: options.signal,
@@ -2986,6 +3125,20 @@ class API {
     const params = new URLSearchParams({ script_file: scriptFile, shot_id: shotId });
     return this.request<ShotGridPlan | null>(
       `/projects/${encodeURIComponent(projectName)}/shot-grids?${params.toString()}`,
+      { signal: options.signal },
+    );
+  }
+
+  /** 参考素材的目标视频模型与参考图预算（K 帧 + 资产图共享名额）。 */
+  static async getShotGridVideoModel(
+    projectName: string,
+    scriptFile: string,
+    shotId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ShotGridVideoModelBudget> {
+    const params = new URLSearchParams({ script_file: scriptFile, shot_id: shotId });
+    return this.request(
+      `/projects/${encodeURIComponent(projectName)}/shot-grids/video-model?${params.toString()}`,
       { signal: options.signal },
     );
   }

@@ -17,7 +17,7 @@ import { useCostStore } from "@/stores/cost-store";
 import { usePromptAuthoringStore } from "@/stores/prompt-authoring-store";
 import type { ProjectData } from "@/types";
 import type { EpisodeScript } from "@/types/script";
-import { isSourceImport } from "@/utils/creation-mode";
+import { isCustomCreation, isSourceImport } from "@/utils/creation-mode";
 import { lazyNamed } from "@/utils/lazy-component";
 import { previewAspect } from "@/utils/preview-aspect";
 
@@ -110,7 +110,10 @@ function EpisodePageContent({
       hasMediaArtifacts={hasMediaArtifacts}
     />
   );
-  const facts = useMemo<EpisodeViewFacts>(() => ({ hasScript, demo }), [hasScript, demo]);
+  const facts = useMemo<EpisodeViewFacts>(
+    () => ({ hasScript, demo, custom: isCustomCreation(projectData) }),
+    [hasScript, demo, projectData],
+  );
   const tabs = useMemo(() => episodeViewTabs(facts), [facts]);
   const view = resolveEpisodeView(searchParams.get(EPISODE_VIEW_PARAM), facts);
 
@@ -219,8 +222,8 @@ function EpisodePageContent({
             />
           }
           progress={
-            // 演示态没有真实项目事实可投影，制作进度不挂载。
-            demo ? null : (
+            // 演示态没有真实项目事实可投影，制作进度不挂载；自定义创作不走工厂步骤，同样不挂载。
+            demo || isCustomCreation(projectData) ? null : (
               <WorkflowPanel
                 projectName={projectName}
                 episode={episode}

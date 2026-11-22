@@ -1,6 +1,6 @@
 16:9 horizontal professional character reference sheet on a pure white seamless studio background.
 
-High-quality semi-realistic 3D character render, refined facial features, realistic anatomy, detailed skin shader with subtle subsurface scattering, crisp PBR clothing materials, sharp focus across every panel, deep focus, neutral color calibration, soft high-key studio lighting and even frontal illumination.
+Follow the project's declared visual style consistently across every panel. For live-action projects, use photographic skin, hair and fabric; for animation projects, retain the declared animation medium. Preserve age, era, costume silhouette and footwear from the approved setting. Use sharp focus across every panel, deep focus, neutral color calibration, soft high-key studio lighting and even frontal illumination.
 
 The pure white background is mandatory and has priority over all visual-style instructions. Keep the entire background clean and uniformly white, without scenery, texture, gradient, vignette or colored lighting. Only a faint neutral contact shadow directly beneath the shoes is allowed.
 

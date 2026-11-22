@@ -25,10 +25,11 @@
       "$ref": "#/$defs/meta"
     },
     "media_type": {
-      "description": "这份 workflow 产出图像还是视频。",
+      "description": "这份 workflow 产出图像、视频还是音频。",
       "enum": [
         "image",
-        "video"
+        "video",
+        "audio"
       ]
     },
     "auth": {
@@ -532,6 +533,13 @@
             "$ref": "#/$defs/referenceImageTarget"
           }
         },
+        "reference_audios": {
+          "description": "参考音频写入目标：每个条目是一个载入音频的节点。槽位序号由 workflow 里 ref_audios.ref_audio_N 的连线决定，条目次序不承载语义。",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/writeTarget"
+          }
+        },
         "width": {
           "type": "array",
           "items": {
@@ -567,6 +575,27 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/seedTarget"
+          }
+        },
+        "text": {
+          "description": "音频端点：待合成的文本写入目标。",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/writeTarget"
+          }
+        },
+        "voice": {
+          "description": "音频端点：音色或音色描述写入目标。取值来自音频 backend 的音色目录。",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/writeTarget"
+          }
+        },
+        "language": {
+          "description": "音频端点：语种写入目标。",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/writeTarget"
           }
         },
         "output": {

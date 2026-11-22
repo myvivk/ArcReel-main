@@ -69,18 +69,30 @@ def _split_keyframe(body: str) -> tuple[str, bool]:
     return _KEYFRAME_PREFIX.sub("", body, count=1).lstrip(), True
 
 
+def _leading_span(text: str) -> tuple[float, float] | None:
+    """镜头正文开头的手写时间段 ``0-5秒：``；没有时返回 ``None``。"""
+    match = _SEGMENT_MARK.match(text)
+    if match is None:
+        return None
+    return (float(match.group(1)), float(match.group(2)))
+
+
 @dataclass(frozen=True, slots=True)
 class ShotFrame:
     """一个镜头（宫格的一格）：序号按出现序从 1 起，景别可缺省，正文是该瞬间的描述。
 
     ``keyframe`` 表示这条镜头被作者标成了关键瞬间（梦境→现实、入场、失态、断章）。
     宫格取格时优先保留它们，而不是按镜头序平均切。
+
+    ``span`` 是作者手写的时间段（``0-5秒：`` 的起止秒）。分段切镜时标记本身不会留在
+    ``text`` 里，必须单独保留，否则下游投影只能按正文长度重排时间码。
     """
 
     number: int
     shot_size: str
     text: str
     keyframe: bool = False
+    span: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +172,13 @@ def parse_scene_shots(scene: str, *, warnings: list[str] | None = None) -> Scene
                 body, keyframe = _split_keyframe(_clean_lines([text[segment.end() : end]]))
                 if body:
                     segment_shots.append(
-                        ShotFrame(number=len(segment_shots) + 1, shot_size="", text=body, keyframe=keyframe)
+                        ShotFrame(
+                            number=len(segment_shots) + 1,
+                            shot_size="",
+                            text=body,
+                            keyframe=keyframe,
+                            span=(float(segment.group(1)), float(segment.group(2))),
+                        )
                     )
             if segment_shots:
                 return SceneShots(
@@ -192,6 +210,7 @@ def parse_scene_shots(scene: str, *, warnings: list[str] | None = None) -> Scene
                 shot_size=(mark.group(2) or "").strip(),
                 text=body,
                 keyframe=keyframe,
+                span=_leading_span(body),
             )
         )
     if not shots:

@@ -38,6 +38,7 @@ from .failures import EXECUTION_ERROR, INTERRUPTED, ComfyuiError
 ARTIFACT_SUFFIXES_BY_MEDIA_TYPE: Mapping[str, frozenset[str]] = {
     "image": frozenset({".png", ".jpg", ".jpeg", ".webp"}),
     "video": frozenset({".mp4", ".mov", ".m4v"}),
+    "audio": frozenset({".flac", ".wav", ".mp3"}),
 }
 
 #: ``media_type`` → 该媒体类型的产物允许的容器 MIME，与上表的扩展名一一对上：视频那三个扩展名
@@ -45,6 +46,7 @@ ARTIFACT_SUFFIXES_BY_MEDIA_TYPE: Mapping[str, frozenset[str]] = {
 ARTIFACT_CONTAINERS_BY_MEDIA_TYPE: Mapping[str, frozenset[str]] = {
     "image": frozenset({"image/png", "image/jpeg", "image/webp"}),
     "video": frozenset({"video/mp4"}),
+    "audio": frozenset({"audio/flac", "audio/wav", "audio/mpeg"}),
 }
 
 #: history 条目里可能挂产物的三个键。只读这三个，且只读 ``output`` 绑定的那个节点。

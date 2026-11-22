@@ -36,8 +36,8 @@
 | `generate_asset_sheets` | generate_assets 按目标集补齐缺图；先报缺失 ID 与数量，用户确认后入队，并等待整批图片完成后再结束本轮。 |
 | `plan_short_drama_storyboards` | plan_short_drama_storyboards 从规范工厂源稿机械生成分镜结构（不调用模型）：新分镜默认全量；部分重切传 regenerate_scene_ids；全量重切或已有媒体先确认。落盘后 image_prompt 为空、条目待编写，下一步走 generate_episode_script。集页入口改为「交给 Agent」。 |
 | `author_prompts` | generate_episode_script，独立 fields=["image_prompt"]；输入是上一步落盘的分镜结构。 |
-| `generate_storyboards` | 用户点名的工厂单图生成，经 generate_storyboards；不能替代 K 帧确认。 |
-| `generate_shot_grids` | configure_shot_grid 逐镜定规格与逐格文本（可先 author_shot_grid_prompt），再 generate_shot_grids 出图；K 帧确认留给用户在分镜详情完成。 |
+| `generate_storyboards` | 用户点名的工厂单图生成，经 generate_storyboards；可选的人工审阅素材，不参与视频。 |
+| `generate_shot_grids` | configure_shot_grid 逐镜定规格，再 generate_shot_grids 出图；K 帧确认留给用户在分镜详情完成。K 帧随视频请求下发并优先占用参考图名额，缺失或未确认时视频准入拒绝。 |
 | `generate_videos` | generate_videos；整批准入 admitted 后入队。 |
 | `create_edit_timeline` | 按 edit-video 新建本集剪辑时间线，按用户要求剪辑、预览和导出。 |
 | `patch_episode_script` | 按问题字段修改视觉状态；get_episode_script 取 revision 后一次 patch_episode_script。 |
@@ -65,7 +65,7 @@
 ## 来源与声音
 
 正式生成要求工厂源稿和视觉来源修订一致，源稿变更后先重新机械分镜。
-分镜步骤只产出结构（边界、时长、口播、原文锚、出场资产），`image_prompt` 由下一步编写；参考素材从中抽取 K 帧，K 帧确认后直接生成视频。
+分镜步骤只产出结构（边界、时长、口播、原文锚、出场资产），`image_prompt` 由下一步按当前视频模型规范编写（每段「视觉锚点 + 一个主要攻防拍」，画面与台词平行推进、每段有戏剧增量）；视频输入固定为资产图 + 提示词 + 已确认 K 帧。
 
 角色声音、参考音频和旁白 TTS 保留。项目选 TTS 时按缺失补齐 narrator 单元音频，
 已经 stale 的音频仍复用，只有用户要求时重合成。TTS 不阻塞视频生成；后期配音项目无需 TTS。

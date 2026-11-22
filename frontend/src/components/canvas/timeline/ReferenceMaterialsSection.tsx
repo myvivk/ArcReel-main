@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowRight, Check, ChevronDown, Copy, History, Images, Loader2, Settings2, Sparkles } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, Copy, History, ImagePlus, Images, Loader2, Settings2, Sparkles, X } from "lucide-react";
+import { enqueueStoryboard } from "@/actions/generation";
 import { API, type FileUrlWidth } from "@/api";
 import {
   AlertDialog,
@@ -16,10 +17,13 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
+import type { ImagePrompt } from "@/types";
 import type { ShotGridLayout, ShotGridPlan, ShotGridVersion } from "@/types/shot-grid";
 import { useProjectsStore } from "@/stores/projects-store";
+import { useAppStore } from "@/stores/app-store";
 import { isResourceBusy, useTasksStore } from "@/stores/tasks-store";
 import { useShotGridDialogStore } from "@/stores/shot-grid-dialog-store";
+import { isStructuredImagePrompt } from "@/utils/prompt-shape";
 import { ShotGridDialogHost } from "./ShotGridDialog";
 import { refreshAfterWrite } from "@/components/canvas/shared/refreshAfterWrite";
 import { errMsg } from "@/utils/async";
@@ -29,6 +33,12 @@ interface ReferenceMaterialsSectionProps {
   scriptFile?: string;
   episode?: number;
   shotId: string;
+  /** 当前分镜的完整动态提示词；自定义生图按整段 image_prompt 提交。 */
+  imagePrompt?: ImagePrompt | string | null;
+  /** 自定义生图产物（generated_assets.storyboard_image）；与宫格产物分开显示。 */
+  storyboardImagePath?: string | null;
+  /** 当前分镜图是否取自已确认的 K 帧宫格；false 时自定义生图是当前审阅素材。 */
+  usesGrid?: boolean;
   aspectRatio?: "9:16" | "16:9";
   readOnly?: boolean;
   disabled?: boolean;
@@ -49,7 +59,8 @@ const LAYOUTS: Record<ShotGridLayout, [rows: number, cols: number]> = {
 const TERMINAL_TASK_STATUSES = new Set(["completed", "succeeded", "failed", "cancelled"]);
 
 export function ReferenceMaterialsSection({
-  projectName, scriptFile, episode, shotId, aspectRatio = "9:16", readOnly, disabled,
+  projectName, scriptFile, episode, shotId, imagePrompt, storyboardImagePath, usesGrid = false,
+  aspectRatio = "9:16", readOnly, disabled,
   saveFirst, beforeGenerate, onPlanChange, onBusyChange, onNeedsRefreshChange,
 }: ReferenceMaterialsSectionProps) {
   const { t } = useTranslation("dashboard");
@@ -64,6 +75,7 @@ export function ReferenceMaterialsSection({
     key: "", plan: null, error: null,
   });
   const [submitting, setSubmitting] = useState(false);
+  const [customSubmitting, setCustomSubmitting] = useState(false);
   const [needsRefresh, setNeedsRefresh] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewCell, setPreviewCell] = useState<ShotGridPlan["cells"][number] | null>(null);
@@ -210,6 +222,34 @@ export function ReferenceMaterialsSection({
     });
   };
 
+  const customPromptText =
+    typeof imagePrompt === "string"
+      ? imagePrompt.trim()
+      : isStructuredImagePrompt(imagePrompt)
+        ? imagePrompt.scene.trim()
+        : "";
+
+  /** 自定义模式生图：完整 image_prompt 原样提交，不改写成单帧。 */
+  const customGenerate = async () => {
+    if (!scriptFile || episode === undefined || readOnly || disabled || busy || customSubmitting) return;
+    if (!customPromptText) {
+      useAppStore.getState().pushToast(t("custom_image_prompt_required"), "warning");
+      return;
+    }
+    if (saveFirst && !(await beforeGenerate())) return;
+    const prompt = typeof imagePrompt === "string"
+      ? imagePrompt
+      : (imagePrompt as unknown as Record<string, unknown>);
+    setCustomSubmitting(true);
+    try {
+      await enqueueStoryboard(projectName, shotId, prompt, scriptFile);
+    } catch (cause) {
+      useAppStore.getState().pushToast(t("generate_storyboard_failed", { message: errMsg(cause) }), "error");
+    } finally {
+      setCustomSubmitting(false);
+    }
+  };
+
   const confirmRegenerate = () => {
     const request = regenerateRequest;
     if (!request || !scriptFile || episode === undefined) return;
@@ -232,6 +272,29 @@ export function ReferenceMaterialsSection({
     setSubmitting(true);
     try {
       const response = await API.confirmShotGrid(projectName, plan.id);
+      if (controller.signal.aborted) return;
+      loading.current?.abort();
+      updatePlan(response.grid);
+      setReloadKey((value) => value + 1);
+      setNeedsRefresh(true);
+      if (await refreshAfterWrite(projectName, t) === "success" && !controller.signal.aborted) {
+        setNeedsRefresh(false);
+      }
+    } catch (cause) {
+      if (!controller.signal.aborted) setResult({ key: scopeKey, plan, error: errMsg(cause) });
+    } finally {
+      if (!controller.signal.aborted) setSubmitting(false);
+    }
+  };
+
+  const unconfirmMaterials = async () => {
+    if (!plan || readOnly || disabled || busy || isResourceBusy("shot_grid", projectName, plan.id)) return;
+    const controller = new AbortController();
+    operation.current?.abort();
+    operation.current = controller;
+    setSubmitting(true);
+    try {
+      const response = await API.unconfirmShotGrid(projectName, plan.id);
       if (controller.signal.aborted) return;
       loading.current?.abort();
       updatePlan(response.grid);
@@ -287,6 +350,19 @@ export function ReferenceMaterialsSection({
     API.getFileUrl(projectName, path, fingerprints[path] ?? null, { width });
   // 预览历史版本时，下面的宫格区域改用那一版的规格与画面。
   const shownPlan = previewPlan ?? plan;
+  // 宫格与自定义生图是两个产物：路径落在当前宫格里时不再重复展示。
+  const gridPaths = new Set(
+    [shownPlan?.composite_path, ...(shownPlan?.cells ?? []).map((cell) => cell.image_path)]
+      .filter((path): path is string => Boolean(path)),
+  );
+  const customStoryboardPath = storyboardImagePath && !gridPaths.has(storyboardImagePath)
+    ? storyboardImagePath
+    : null;
+  // 审阅区只展示当前这一份产物：只要这一镜有可用的宫格记录（已确认或待确认），就优先展示
+  // K 帧——视频只消费已确认 K 帧，自定义生图不替代它。没有宫格记录时才展示自定义生图。
+  const hasGridPlan = Boolean(plan && plan.bound !== false);
+  const gridIsCurrent = usesGrid || hasGridPlan || !customStoryboardPath;
+  const customIsCurrent = !gridIsCurrent && Boolean(customStoryboardPath);
   // 宫格记录没有版本号，按时间正序编号，和视频的 v1/v2 保持一致。
   const orderedVersions = [...versions].sort((a, b) => (a.updated_at ?? "").localeCompare(b.updated_at ?? ""));
   const versionNumber = (id?: string | null) =>
@@ -309,9 +385,13 @@ export function ReferenceMaterialsSection({
     ? "h-28"
     : placeholderRows === 3 ? "h-84" : placeholderRows === 1 ? "h-28" : "h-56";
   const placeholderWidthClass = placeholderCols === 3 ? "max-w-150" : placeholderCols === 1 ? "max-w-50" : "max-w-100";
-  const statusLabel = plan?.stale
-    ? plan?.status === "confirmed" ? t("shot_materials_stale_confirmed") : t("shot_materials_stale")
-    : plan?.status === "confirmed" ? t("shot_materials_confirmed")
+  // 未绑定优先于「过期」：过期只说明输入变了，绑定丢失意味着这份宫格已不属于当前分镜，
+  // 不能再按「可继续用当前 K 帧」引导。
+  const statusLabel = plan?.bound === false
+    ? t("shot_materials_unbound")
+    : plan?.stale
+      ? plan?.status === "confirmed" ? t("shot_materials_stale_confirmed") : t("shot_materials_stale")
+      : plan?.status === "confirmed" ? t("shot_materials_confirmed")
       : plan?.status === "completed" ? t("shot_materials_ready")
         : plan?.status === "generating" ? t("shot_grid_generating")
           : plan?.status === "failed" ? t("shot_materials_failed") : t("shot_materials_not_generated");
@@ -328,7 +408,7 @@ export function ReferenceMaterialsSection({
         <span className="flex text-muted-foreground"><Images aria-hidden className="size-3.5" /></span>
         <h3 id={titleId} className="text-xs font-medium text-muted-foreground">{t("shot_reference_materials")}</h3>
         <span className="flex-1" />
-        {versions.length > 0 && (
+        {versions.length > 0 && gridIsCurrent && (
           <Popover open={versionOpen} onOpenChange={setVersionOpen}>
             <PopoverTrigger render={<Button variant="ghost" size="xs" />}>
               <History aria-hidden data-icon="inline-start" />
@@ -369,8 +449,13 @@ export function ReferenceMaterialsSection({
         )}
       </div>
       {/* 常态不再占一行说明：只有过期或失败这类要用户处理的状态才提示。 */}
-      {plan?.stale || plan?.status === "failed" ? (
-        <p role="status" className={plan?.stale ? "text-xs text-warn" : "text-xs text-muted-foreground"}>{statusLabel}</p>
+      {gridIsCurrent && (plan?.stale || plan?.bound === false || plan?.status === "failed") ? (
+        <p
+          role="status"
+          className={plan?.stale || plan?.bound === false ? "text-xs text-warn" : "text-xs text-muted-foreground"}
+        >
+          {statusLabel}
+        </p>
       ) : null}
       {error || plan?.error_message ? <p role="alert" className="text-xs text-destructive">{error || plan?.error_message}</p> : null}
       {needsRefresh && (
@@ -416,15 +501,56 @@ export function ReferenceMaterialsSection({
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
-          {plan?.status === "completed" && (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={!scriptFile || episode === undefined || disabled || busy || customSubmitting || !customPromptText}
+            title={!customPromptText ? t("custom_image_prompt_required") : undefined}
+            onClick={() => void customGenerate()}
+          >
+            {customSubmitting ? (
+              <Loader2 aria-hidden data-icon="inline-start" className="animate-spin" />
+            ) : (
+              <ImagePlus aria-hidden data-icon="inline-start" />
+            )}
+            {t("shot_custom_generate_storyboard")}
+          </Button>
+          {gridIsCurrent && plan?.status === "completed" && (
             <Button type="button" size="xs" disabled={disabled || busy || plan.stale}
               onClick={() => void confirmMaterials()}>
               {submitting ? <Loader2 aria-hidden data-icon="inline-start" className="animate-spin" /> : <Check aria-hidden data-icon="inline-start" />}
               {t("shot_confirm_materials")}
             </Button>
           )}
+          {gridIsCurrent && plan?.status === "confirmed" && (
+            <Button type="button" variant="outline" size="xs" disabled={disabled || busy}
+              onClick={() => void unconfirmMaterials()}>
+              {submitting ? <Loader2 aria-hidden data-icon="inline-start" className="animate-spin" /> : <X aria-hidden data-icon="inline-start" />}
+              {t("shot_unconfirm_materials")}
+            </Button>
+          )}
         </div>
       )}
+      {customIsCurrent && customStoryboardPath ? (
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-medium text-muted-foreground">{t("shot_custom_image_label")}</span>
+          <p className="text-xs text-subtle-foreground">{t("shot_custom_image_current_hint")}</p>
+          <button
+            type="button"
+            aria-label={t("shot_custom_image_label")}
+            onClick={() => setPreviewUrl(imageUrl(customStoryboardPath))}
+            className="focus-ring w-fit max-w-full overflow-hidden rounded-md border border-border bg-muted/20"
+          >
+            <img
+              src={imageUrl(customStoryboardPath, 1280)}
+              alt={t("shot_custom_image_label")}
+              className="max-h-56 w-auto max-w-full object-contain"
+            />
+          </button>
+        </div>
+      ) : null}
+      <div hidden={!gridIsCurrent}>
       {fallbackPlan && showFallback && fallbackPlan.composite_path ? (
         <div className="w-fit max-w-full rounded-md border border-border bg-muted/20 p-2">
           <p className="mb-2 text-xs text-muted-foreground">
@@ -539,6 +665,7 @@ export function ReferenceMaterialsSection({
           </span>
         </div>
       )}
+      </div>
       <Dialog
         open={previewUrl !== null}
         onOpenChange={(open) => {

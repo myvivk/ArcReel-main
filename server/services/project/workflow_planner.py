@@ -39,6 +39,7 @@ from lib.workflow.workflow_state import WorkflowBlocker, WorkflowStateService, W
 from server.services.admission.video_batch_admission import (
     admit_storyboard_video_request,
     build_storyboard_video_specs,
+    resolve_narration_delivery,
     resolve_voice_context,
     speech_admission_problems,
 )
@@ -286,8 +287,10 @@ class WorkflowPlanner:
             item for item in facts.items if isinstance(item.get(id_field), str) and str(item[id_field]) in requested
         ]
         voice_characters = await resolve_voice_context(facts.project, status.project.content_mode)
+        include_narration = await resolve_narration_delivery(facts.project)
         specs, refused = await asyncio.to_thread(
             build_storyboard_video_specs,
+            include_narration=include_narration,
             items=items,
             id_field=id_field,
             content_mode=status.project.content_mode,

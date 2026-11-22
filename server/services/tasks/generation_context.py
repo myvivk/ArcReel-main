@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from lib.backends.audio_backends.base import AudioCapability, VoiceOption
+from lib.backends.audio_backends.base import AudioCapability, VoiceMode, VoiceOption
 from lib.backends.backend_assembly import assemble_backend
 from lib.backends.gemini_shared import get_shared_rate_limiter
 from lib.config.resolver import (
@@ -292,6 +292,8 @@ class AudioLaneResult:
     backend_name: str
     backend_model: str
     voices: tuple[VoiceOption, ...]
+    #: ``preset`` 时 ``voice`` 是音色目录 id；``description`` 时它是一段自然语言音色描述。
+    voice_mode: VoiceMode = VoiceMode.PRESET
 
 
 def _prompt_spec_of(video_backend: Any) -> str | None:
@@ -311,6 +313,7 @@ def _lane_not_declared(lane: str, request_hint: str) -> RuntimeError:
     return RuntimeError(
         f"{lane} lane 未声明：调用 resolve_generation_context 时传入 {request_hint} 才能访问该 lane 的解析产物"
     )
+
 
 @dataclass(frozen=True)
 class GenerationContext:
@@ -459,6 +462,7 @@ async def resolve_generation_context(
                 backend_name=audio_backend.name,
                 backend_model=audio_backend.model,
                 voices=tuple(audio_backend.list_voices()),
+                voice_mode=getattr(audio_backend, "voice_mode", VoiceMode.PRESET),
             )
 
     generator = MediaGenerator(

@@ -38,6 +38,7 @@ from lib.config.resolver import (
 )
 from lib.db import async_session_factory
 from lib.episode.episode_management import create_episode
+from lib.episode.episode_paths import episode_script_relpath
 from lib.episode.episode_target_duration import (
     EPISODE_TARGET_DURATION_FIELD,
     MAX_EPISODE_TARGET_DURATION,
@@ -60,6 +61,7 @@ from lib.project.project_change_hints import project_change_source
 from lib.project.project_manager import EpisodeScriptReboundError, get_project_manager
 from lib.prompts.style_templates import is_known_template, resolve_template_prompt
 from lib.script.script_batch_edit import ScriptBatchEditCommand, ScriptBatchEditor, blank_item_after, script_revision
+from lib.script.script_document import build_blank_script
 from lib.script.script_editor import resolve_items
 from lib.script.script_references import annotate_derivative_references
 from lib.speech.character_voice import PROJECT_FIELD as CHARACTER_VOICE_BINDING_FIELD
@@ -274,8 +276,8 @@ class CreateProjectRequest(BaseModel):
     style: str | None = ""  # 保留但不再是用户入口
     content_mode: Literal["drama"] = "drama"
     # 创作模式（docs/adr/0100）：剧本来源，创建即定、之后不可变。缺省 AI 原创，行为与改动前一致；
-    # source_import 创建成功后自动建第 1 集，响应回带 first_episode。
-    creation_mode: Literal["ai_original", "source_import"] = "ai_original"
+    # source_import / custom 创建成功后自动建第 1 集，响应回带 first_episode。
+    creation_mode: Literal["ai_original", "source_import", "custom"] = "ai_original"
     aspect_ratio: str | None = "9:16"
     default_duration: int | None = None
     # 单集目标时长（秒）：可选软偏好，非 ad 项目适用；区间校验在 _validated_episode_target_duration。
@@ -722,8 +724,14 @@ async def create_project(
                     creation_mode=req.creation_mode,
                 )
                 # 导入原文的入口在剧本页，项目刚建好时没有集就没有剧本页，故创建成功后建第 1 集；
-                # AI 原创不建集，行为与改动前一致（docs/adr/0100）。
-                first_episode = create_episode(manager, project_name) if req.creation_mode == "source_import" else None
+                # 自定义创作则直接进入固定工作台，同样先建第 1 集并落一份空白正式剧本，
+                # 供用户手写分镜（docs/adr/0100）。AI 原创不建集，行为与改动前一致。
+                first_episode = (
+                    create_episode(manager, project_name) if req.creation_mode in ("source_import", "custom") else None
+                )
+                if req.creation_mode == "custom" and first_episode is not None:
+                    blank = build_blank_script(manager.load_project(project_name), first_episode)
+                    manager.save_script(project_name, blank, episode_script_relpath(first_episode))
             response: dict[str, Any] = {"success": True, "name": project_name, "project": project}
             if first_episode is not None:
                 response["first_episode"] = first_episode
@@ -1239,9 +1247,13 @@ async def preview_script_item_prompts(
         None,
         description="生成弹窗里选中的候选视频模型（provider/model）；给出时按该模型渲染提示词格式",
     ),
+    character_voice_binding: str | None = Query(
+        None,
+        description="生成弹窗里尚未保存的角色声音绑定方式；给出时本次预览按它渲染",
+    ),
     draft: bool = Query(
         False,
-        description="参考素材 K 帧未确认时仍渲染视频提示词草稿（不含 K 帧声明），供写作阶段核对模型方言",
+        description="保留给写作阶段核对模型方言；视频输入为资产图 + 提示词 + 本镜已确认 K 帧",
     ),
 ):
     """渲染该条目当前会送进图像 / 视频模型的最终提示词文本。
@@ -1254,7 +1266,14 @@ async def preview_script_item_prompts(
     此时报「先修复」比渲染一份不会被发出的文本诚实。
     """
     try:
-        preview = await preview_item_prompts(name, script_file, item_id, video_backend=video_backend, draft=draft)
+        preview = await preview_item_prompts(
+            name,
+            script_file,
+            item_id,
+            video_backend=video_backend,
+            character_voice_binding=character_voice_binding,
+            draft=draft,
+        )
     except ScriptItemNotFound as exc:
         raise NotFoundError("script_item_not_found", id=item_id) from exc
     except FileNotFoundError as exc:
@@ -1494,6 +1513,11 @@ async def update_scene(
                 "segment_break",
                 "utterances",
                 "note",
+                # 自定义创作工作台的镜头字段（见 lib/script/script_models.py 的 DramaScene）。
+                "title",
+                "shot_size",
+                "camera_motion",
+                "custom_image_prompt",
             }
             fields: dict[str, Any] = {}
             for key, raw_value in req.updates.items():

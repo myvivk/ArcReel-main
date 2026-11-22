@@ -103,6 +103,8 @@ from lib.project.project_migration_failure import (
 )
 from lib.project.project_migration_guard import project_migration_failure
 from lib.project.project_migrations import migrate_project_with_verdict
+from lib.script.grid.keyframe_parser import shot_scene_text
+from lib.script.prompt_quality_review import review_timed_prompt
 from lib.script.script_batch_edit import (
     ScriptBatchEditCommand,
     ScriptBatchEditLocation,
@@ -120,6 +122,7 @@ from lib.script.script_editor import (
     resolve_items,
     split_segment,
 )
+from lib.script.storyboard_sequence import get_storyboard_items
 from lib.speech.character_voice import VALID_CHARACTER_VOICE_BINDINGS
 from lib.speech.narration_config import (
     POST_PRODUCTION,
@@ -858,6 +861,106 @@ class ImportShortDramaArtifactItem(BaseModel):
     )
 
 
+class RewriteSourceEpisodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    episode_id: PositiveEpisode = Field(description=EPISODE_ID_DESCRIPTION)
+    confirm_artifacts: bool = Field(
+        default=False,
+        description="本集已有分镜图或视频时，用户确认这些产物会变为过期后才传 true",
+    )
+
+
+def _diagnostic_text(exc: object) -> str:
+    """把 ``with_diagnostic`` 附加的内容压成一段可读文本。
+
+    机检失败时诊断是字符串列表（逐条缺陷）；其他场景可能是结构化 dict（如原文可改编性
+    评估的 not-ready 明细）。Agent 要转述给用户，所以只保留人能读懂的部分，不倾倒整份结构。
+    """
+
+    diagnostic = getattr(exc, "diagnostic", None)
+    if diagnostic is None:
+        return ""
+    if isinstance(diagnostic, str):
+        return diagnostic.strip()
+    if isinstance(diagnostic, list):
+        parts = [str(item).strip() for item in diagnostic if str(item).strip()]
+        return "；".join(parts)
+    if isinstance(diagnostic, Mapping):
+        issues = diagnostic.get("issues")
+        if isinstance(issues, list):
+            parts = []
+            for item in issues:
+                if isinstance(item, Mapping):
+                    problem = item.get("problem") or item.get("message") or ""
+                    suggestion = item.get("suggestion") or ""
+                    parts.append(f"{problem}（{suggestion}）" if suggestion else str(problem))
+            return "；".join(part for part in parts if part)
+        summary = diagnostic.get("summary")
+        if isinstance(summary, str):
+            return summary
+    return ""
+
+
+async def rewrite_source_episode(
+    request: ToolRequest[RewriteSourceEpisodeRequest],
+    scope: ProjectScope,
+    caller: CallerContext,
+    services: Services,
+) -> ToolOutcome[Any]:
+    """按已保存的原文重写本集剧本：与 Web「重新导入」同一个实现。
+
+    原文从服务端读取（不接收调用方传入的正文）：Agent 侧改原文应走 ``put`` 语义的保存工具，
+    两处各写一份正文会让「用户看到的是哪一版原文」失去唯一真相。
+    """
+
+    from lib.infra.api_errors import ApiError
+    from server.services import source_import as source_import_service
+
+    project_name = scope.project_name
+    episode = int(request.value.episode_id)
+    try:
+        original = await source_import_service.load_original(
+            projects=services.projects,
+            project_name=project_name,
+            episode=episode,
+        )
+        text = (original.text or "").strip()
+        if not text:
+            return ToolOutcome(
+                problem=ToolProblem(
+                    "source_import_text_missing",
+                    f"第 {episode} 集还没有保存原文，先让用户粘贴原文或把它保存到项目再重写。",
+                )
+            )
+        result = await source_import_service.import_source_episode(
+            projects=services.projects,
+            project_name=project_name,
+            episode=episode,
+            text=text,
+            expected_revision=original.revision,
+            confirm_artifacts=request.value.confirm_artifacts,
+            user_id=caller.user_id,
+        )
+    except ApiError as exc:
+        # 机检未过时把逐条缺陷原样带出去：这是用户唯一能据此决定「补原文还是降档」的信息。
+        # 只回一个错误码，Agent 无从转述，用户只会看到「失败了」。
+        detail = _diagnostic_text(exc)
+        message = f"{exc.key}: {detail}" if detail else str(exc)
+        return ToolOutcome(problem=ToolProblem(exc.key, message, params=dict(exc.params) or None))
+    except Exception as exc:
+        return ToolOutcome(problem=ToolProblem("internal_error", f"重写剧本失败：{exc}"))
+    return ToolOutcome(
+        value={
+            "episode": episode,
+            "path": result.path,
+            "revision": result.revision,
+            "markdown_chars": len(result.markdown),
+            "warnings": [dict(item) for item in result.quality_warnings],
+        }
+    )
+
+
 class IngestShortDramaArtifactsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -1362,6 +1465,126 @@ async def get_prompt_preview(
     except Exception as exc:
         return ToolOutcome(problem=ToolProblem("internal_error", f"get_prompt_preview 失败: {exc}"))
     return ToolOutcome(value=preview)
+
+
+class ReviewPromptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text: str | None = Field(
+        default=None,
+        description="直接评测的提示词正文；与 script + item_id 二选一。传入时 duration_seconds 必填。",
+    )
+    script: str | None = Field(
+        default=None, description="剧本纯文件名（不含目录），如 episode_2.json；从项目读取时使用。"
+    )
+    item_id: str | None = Field(default=None, description="分镜条目 id，如 E2S01；与 script 一起使用。")
+    duration_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description="分镜时长（秒）。text 模式必填；item 模式省略时从剧本读取。",
+    )
+    registered_names: list[str] = Field(
+        default_factory=list, description="已登记资产名清单；item 模式省略时从项目补全。"
+    )
+    character_names: list[str] = Field(default_factory=list, description="已登记角色名；item 模式省略时从项目补全。")
+    prop_names: list[str] = Field(default_factory=list, description="已登记道具名；item 模式省略时从项目补全。")
+    scene_names: list[str] = Field(default_factory=list, description="已登记场景名；item 模式省略时从项目补全。")
+    previous_text: str | None = Field(default=None, description="上一条分镜的提示词正文；item 模式省略时自动取上一条。")
+    has_dialogue: bool = Field(
+        default=False,
+        description=(
+            "该提示词所在镜头是否有台词。有台词时每段动作预算收紧为一个主动作加一个反应；"
+            "item 模式会自动读取脚本里的 utterances。"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _require_source(self) -> ReviewPromptRequest:
+        has_text = bool(self.text and self.text.strip())
+        has_item = bool(self.script and self.item_id)
+        if has_text == has_item:
+            raise ValueError("text 与 script + item_id 必须二选一")
+        if has_text and self.duration_seconds is None:
+            raise ValueError("text 模式必须提供 duration_seconds")
+        return self
+
+
+async def review_prompt(
+    request: ToolRequest[ReviewPromptRequest],
+    scope: ProjectScope,
+    _caller: CallerContext,
+    services: Services,
+) -> ToolOutcome[dict[str, object]]:
+    """评测时间段式分镜提示词：动作密度、可行性、空间调度、资产绑定与首尾帧。
+
+    只读：不改写提示词、不写项目、不入队。``text`` 模式评测任意文本；``script + item_id``
+    模式从项目读取该条提示词、时长、出场资产与上一条承接文本。
+    """
+    value = request.value
+    try:
+        if value.text and value.text.strip():
+            return ToolOutcome(
+                value=review_timed_prompt(
+                    value.text,
+                    duration_seconds=value.duration_seconds,
+                    registered_names=value.registered_names,
+                    character_names=value.character_names,
+                    registered_props=value.prop_names,
+                    scene_names=value.scene_names,
+                    previous_text=value.previous_text,
+                    has_dialogue=value.has_dialogue,
+                )
+            )
+        filename = value.script or ""
+        if "/" in filename or "\\" in filename or filename in {".", ".."}:
+            return ToolOutcome(problem=ToolProblem("invalid_request", "script 必须是纯文件名"))
+        if problem := await migration_gate(scope, services):
+            return ToolOutcome(problem=problem)
+        projects = services.projects
+        script = await asyncio.to_thread(projects.load_script, scope.project_name, filename)
+        project = await asyncio.to_thread(projects.load_project, scope.project_name)
+        items, id_field, _, _, _ = get_storyboard_items(script)
+        index = next((i for i, item in enumerate(items) if str(item.get(id_field, "")) == value.item_id), None)
+        if index is None:
+            return ToolOutcome(problem=ToolProblem("item_not_found", f"剧本中不存在分镜 {value.item_id}"))
+        item = items[index]
+        previous_text = value.previous_text
+        if previous_text is None and index > 0:
+            previous_text = shot_scene_text(items[index - 1])
+        characters = {str(name) for name in (project.get("characters") or {})}
+        props = {str(name) for name in (project.get("props") or {})}
+        scenes = {str(name) for name in (project.get("scenes") or {})}
+        prop_descriptions = {
+            str(name): str(record.get("description") or "")
+            for name, record in (project.get("props") or {}).items()
+            if isinstance(record, dict)
+        }
+        cast_names = {
+            str(name)
+            for field in ("characters_in_scene", "props")
+            for name in (item.get(field) or [])
+            if isinstance(name, str) and name.strip()
+        }
+        duration = value.duration_seconds if value.duration_seconds is not None else item.get("duration_seconds")
+        result = review_timed_prompt(
+            shot_scene_text(item),
+            duration_seconds=duration,
+            registered_names=value.registered_names or characters | props | scenes,
+            character_names=value.character_names or characters,
+            registered_props=value.prop_names or props,
+            scene_names=value.scene_names or scenes,
+            previous_text=previous_text,
+            has_dialogue=bool(item.get("utterances")) or value.has_dialogue,
+            cast_names=cast_names,
+            prop_descriptions=prop_descriptions,
+        )
+    except FileNotFoundError as exc:
+        return ToolOutcome(problem=ToolProblem("file_not_found", str(exc)))
+    except (TypeError, ValueError) as exc:
+        return ToolOutcome(problem=ToolProblem("invalid_request", str(exc)))
+    except Exception as exc:
+        return ToolOutcome(problem=ToolProblem("internal_error", f"review_prompt 失败: {exc}"))
+    return ToolOutcome(value=result)
 
 
 async def list_source_files(

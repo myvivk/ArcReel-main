@@ -325,7 +325,9 @@ def build_ai_fill_prompt(asset_type: str, name: str, context: Mapping[str, Any])
     )
     if asset_type == "character":
         scope += (
-            "3) voice_style：该角色的声音/台词风格（语速、语气、音色倾向），用于配音参考。\n"
+            "3) voice_style：该角色的 TTS 音色描述，用一句自然中文写，必须明确性别与年龄段"
+            "（如「少年男性」「青年女性」），并覆盖音高、语速、音色质感、情绪与性格；"
+            "不要写台词内容。示例：「少年男性，音色清亮偏冷，语速偏快，情绪克制，性格内敛」。\n"
             "4) derivatives：该角色可能出现的外观变体（如不同服装/年龄/状态），每条含 name 与 description；"
             "没有合适变体时返回空数组。\n"
         )

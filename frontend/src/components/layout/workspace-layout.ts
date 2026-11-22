@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { WORKSPACE_ROUTE_EPISODES } from "@/app-routes";
+import { WORKSPACE_ROUTE_CUSTOM, WORKSPACE_ROUTE_EPISODES } from "@/app-routes";
 
 /** 侧栏折叠后的图标栏宽度。 */
 export const SIDEBAR_RAIL_WIDTH = 56;
@@ -54,13 +54,18 @@ export function persistSidebarCollapsed(collapsed: boolean): void {
 }
 
 /**
- * 侧栏自动折叠为图标栏的原因：紧凑档一律折叠；标准档在单集页（分镜、剪辑）与分集视图折叠。
- * `location` 是工作区嵌套路由内的路径（如 `/episodes/3`）。没有原因时侧栏跟随用户的选择。
+ * 侧栏自动折叠为图标栏的原因：紧凑档一律折叠；标准档在单集页（分镜、剪辑）、分集视图与
+ * 自定义创作固定工作台折叠。`location` 是工作区嵌套路由内的路径（如 `/episodes/3`）。
+ * 没有原因时侧栏跟随用户的选择。
  */
-export function sidebarAutoCollapseReason(location: string, compact: boolean): "compact" | "episodes" | null {
+export function sidebarAutoCollapseReason(
+  location: string,
+  compact: boolean,
+): "compact" | "episodes" | "custom" | null {
   if (compact) return "compact";
   const path = location.replace(/(.)\/$/, "$1");
   if (path === `/${WORKSPACE_ROUTE_EPISODES}` || path.startsWith(`/${WORKSPACE_ROUTE_EPISODES}/`)) return "episodes";
+  if (path === `/${WORKSPACE_ROUTE_CUSTOM}`) return "custom";
   return null;
 }
 

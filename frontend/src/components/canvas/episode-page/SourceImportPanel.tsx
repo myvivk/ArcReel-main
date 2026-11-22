@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertTriangle, CircleCheck, Loader2, ShieldCheck, Sparkles } from "lucide-react";
+import { AlertTriangle, Bot, CircleCheck, Loader2, ShieldCheck } from "lucide-react";
 
 import {
   API,
@@ -15,7 +15,12 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { errMsg } from "@/utils/async";
 import { SOURCE_IMPORT_MAX_CHARS } from "@/utils/creation-mode";
+import { useEpisodeLedger } from "@/hooks/useEpisodeLedger";
+import { useAppStore } from "@/stores/app-store";
+import { useAssistantStore } from "@/stores/assistant-store";
+import { episodeAgentRef } from "@/utils/episode-display";
 import { EpisodeHeaderActions } from "./EpisodeHeaderActions";
+import { sourceImportHandoffText } from "./source-import-handoff";
 
 interface SourceImportPanelProps {
   projectName: string;
@@ -49,7 +54,6 @@ export function SourceImportPanel({
   hasMediaArtifacts,
   reloadToken,
   onImported,
-  onShowOriginal,
   onStaleChange,
 }: SourceImportPanelProps) {
   const { t, i18n } = useTranslation(["dashboard", "common"]);
@@ -71,6 +75,8 @@ export function SourceImportPanel({
   const [confirming, setConfirming] = useState(false);
   const controllerRef = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const ledger = useEpisodeLedger();
+  const assistantBusy = useAssistantStore((state) => state.sending || state.sessionStatus === "running");
 
   const requestKey = `${projectName}:${episode}:${reloadToken}:${attempt}`;
   // 原文与剧本分开落盘：还没有生成剧本时也可能已经保存过原文（生成前先存一份）。
@@ -169,6 +175,37 @@ export function SourceImportPanel({
     controllerRef.current?.abort();
     controllerRef.current = null;
     setGenerating(false);
+  };
+
+  /**
+   * 把「按原文生成 / 重写本集剧本」交给 Agent。
+   *
+   * 不再由这里直连文本模型：产出要过红果节奏机检，一次不过需要读懂具体缺陷再返修，
+   * 直连调用只能把失败原样抛回面板。Agent 有 inspect/machine-check 的能力来回打磨，
+   * 也能在失败时直接说明缺哪一项。
+   */
+  const handOffToAgent = (rewrite: boolean) => {
+    if (!text.trim()) {
+      setError(t("source_import_text_required"));
+      return;
+    }
+    // 原文有未保存改动时先存一版：Agent 读的是服务端原文，草稿它看不到。
+    const proceed = () => {
+      const prompt = sourceImportHandoffText(t, {
+        episodeRef: episodeAgentRef(ledger, episode, t),
+        saved: !dirty,
+        hasScript: rewrite,
+      });
+      useAssistantStore.getState().setInput(prompt);
+      useAppStore.getState().setAssistantPanelOpen(true);
+    };
+    if (dirty) {
+      void saveOriginal().then((ok) => {
+        if (ok) proceed();
+      });
+      return;
+    }
+    proceed();
   };
 
   const runImport = async (confirmArtifacts: boolean) => {
@@ -295,26 +332,23 @@ export function SourceImportPanel({
               {saving && <Loader2 aria-hidden data-icon="inline-start" className="animate-spin" />}
               {t(saving ? "source_import_saving_original" : "source_import_save_original")}
             </Button>
-            <Button
-              onClick={() => {
-                // 重新导入的风险提示在原文面板内：先切到原文视图，用户才看得到。
-                onShowOriginal();
-                setConfirming(true);
-              }}
-              disabled={!canGenerate}
-            >
-              <Sparkles aria-hidden data-icon="inline-start" />
-              {t("source_import_reimport")}
+            <Button onClick={() => handOffToAgent(true)} disabled={!canGenerate || assistantBusy}>
+              {assistantBusy ? (
+                <Loader2 aria-hidden data-icon="inline-start" className="animate-spin" />
+              ) : (
+                <Bot aria-hidden data-icon="inline-start" />
+              )}
+              {t(assistantBusy ? "source_import_agent_busy" : "source_import_agent_rewrite_button")}
             </Button>
           </>
         ) : (
-          <Button onClick={() => void runImport(false)} disabled={!canGenerate}>
-            {generating ? (
+          <Button onClick={() => handOffToAgent(false)} disabled={!canGenerate || assistantBusy}>
+            {assistantBusy ? (
               <Loader2 aria-hidden data-icon="inline-start" className="animate-spin" />
             ) : (
-              <Sparkles aria-hidden data-icon="inline-start" />
+              <Bot aria-hidden data-icon="inline-start" />
             )}
-            {t(generating ? "source_import_generating" : "source_import_generate")}
+            {t(assistantBusy ? "source_import_agent_busy" : "source_import_agent_generate_button")}
           </Button>
         )}
         {generating && (
@@ -339,14 +373,23 @@ export function SourceImportPanel({
             <AlertTriangle aria-hidden />
           )}
           <AlertTitle>
-            {validation.ok
-              ? (validation.warnings?.length ?? 0) > 0
-                ? t("source_import_validation_warning_title")
-                : t("source_import_validation_passed")
-              : t("source_import_validation_failed")}
+            {validation.summary ||
+              (validation.ok
+                ? t("source_import_validation_passed")
+                : t("source_import_validation_failed"))}
           </AlertTitle>
           <AlertDescription>
-            <p>{validation.summary}</p>
+            {validation.capacity && (
+              <p className="mt-2 font-medium">
+                {t("source_import_capacity_line", {
+                  beats: validation.capacity.supported_beats,
+                  seconds: validation.capacity.supported_seconds,
+                  target: validation.capacity.target_seconds,
+                  required: validation.capacity.required_beats,
+                  gap: validation.capacity.gap_beats,
+                })}
+              </p>
+            )}
             {validation.issues.length > 0 && (
               <ul className="mt-2 list-disc space-y-2 pl-5">
                 {validation.issues.map((issue, index) => (
@@ -359,9 +402,18 @@ export function SourceImportPanel({
             )}
             {validation.warnings?.length ? (
               <ul className="mt-2 list-disc space-y-1 pl-5">
-                {validation.warnings.map((warning, index) => (
-                  <li key={index}>{warning}</li>
-                ))}
+                {validation.warnings.map((warning, index) => {
+                  const separator = warning.indexOf("：");
+                  if (separator <= 0) {
+                    return <li key={index}>{warning}</li>;
+                  }
+                  return (
+                    <li key={index}>
+                      <strong>{warning.slice(0, separator)}</strong>
+                      {warning.slice(separator)}
+                    </li>
+                  );
+                })}
               </ul>
             ) : null}
             {validation.evidence.length > 0 && (

@@ -11,6 +11,8 @@ from server.agent_toolset.jianying_drafts import JIANYING_DRAFT_TOOLS
 from server.agent_toolset.media_generation import MEDIA_GENERATION_TOOLS
 from server.agent_toolset.orientation import ORIENTATION_TOOLS
 from server.agent_toolset.project_entry import PROJECT_ENTRY_TOOLS
+from server.agent_toolset.prompt_review import PROMPT_REVIEW_TOOLS
+from server.agent_toolset.reference_review import REFERENCE_REVIEW_TOOLS
 from server.agent_toolset.repair_channel import REPAIR_CHANNEL_TOOLS
 from server.agent_toolset.script_authoring import SCRIPT_AUTHORING_TOOLS
 from server.agent_toolset.script_editing import SCRIPT_EDITING_TOOLS
@@ -29,6 +31,8 @@ AGENT_TOOLSET: tuple[AgentToolDeclaration, ...] = (
     *FINAL_CUT_TOOLS,
     *JIANYING_DRAFT_TOOLS,
     *SCRIPT_AUTHORING_TOOLS,
+    *PROMPT_REVIEW_TOOLS,
+    *REFERENCE_REVIEW_TOOLS,
     *REPAIR_CHANNEL_TOOLS,
     *SCRIPT_EDITING_TOOLS,
 )

@@ -6,13 +6,14 @@ import {
   WORKSPACE_ROUTE_SCENES,
   WORKSPACE_ROUTE_PROPS,
   WORKSPACE_ROUTE_EPISODES,
+  WORKSPACE_ROUTE_CUSTOM,
 } from "@/app-routes";
 import { useTranslation } from "react-i18next";
 import { useProjectsStore } from "@/stores/projects-store";
 import { refreshAfterWrite } from "@/components/canvas/shared/refreshAfterWrite";
 import { useDemoWorkbench } from "@/onboarding/use-demo-workbench";
 import { isDemoProject } from "@/onboarding/demo-project";
-import { isSourceImport } from "@/utils/creation-mode";
+import { isCustomCreation, isSourceImport } from "@/utils/creation-mode";
 import { useAppStore } from "@/stores/app-store";
 import { useConfigStatusStore } from "@/stores/config-status-store";
 import { useActiveResourceIds } from "@/stores/tasks-store";
@@ -43,6 +44,7 @@ import {
 import type { EpisodeScript } from "@/types/script";
 
 const StoryPlanningCanvas = lazyNamed(() => import("./story/StoryPlanningCanvas"), "StoryPlanningCanvas");
+const CustomStudioPage = lazyNamed(() => import("./custom/CustomStudioPage"), "CustomStudioPage");
 
 /** 集级路由 path，与渲染该集的 `<Route>` 共用一份。 */
 const EPISODE_ROUTE_PATH = `/${WORKSPACE_ROUTE_EPISODES}/:episodeId`;
@@ -86,6 +88,8 @@ export function StudioCanvasRouter() {
   const demoMode = useDemoWorkbench();
   // 导入原文项目没有故事规划：地址栏直达 /story 时重定向回概览（与侧栏入口收敛成对）。
   const sourceImport = isSourceImport(currentProjectData);
+  // 自定义创作跳过 AI 剧本与 AI 分镜：工作台是唯一主界面，其他入口回到 /custom。
+  const customCreation = isCustomCreation(currentProjectData);
 
   // 演示态不发真实能力请求。demoMode 演示→真实切换时先于 store 变为 false，
   // currentProjectName 单独判一次兜住这一帧仍读到旧演示项目名的窗口。
@@ -390,11 +394,38 @@ export function StudioCanvasRouter() {
   return (
     <Switch>
       <Route path="/">
-        <OverviewCanvas
-          projectName={currentProjectName}
-          projectData={currentProjectData}
-          readOnly={demoMode}
-        />
+        {customCreation ? (
+          <Redirect to={`/${WORKSPACE_ROUTE_CUSTOM}`} />
+        ) : (
+          <OverviewCanvas
+            projectName={currentProjectName}
+            projectData={currentProjectData}
+            readOnly={demoMode}
+          />
+        )}
+      </Route>
+
+      <Route path={`/${WORKSPACE_ROUTE_CUSTOM}`}>
+        {(() => {
+          if (!customCreation) return <Redirect to="/" />;
+          const episode = currentProjectData?.episodes?.[0];
+          if (!episode) return <WorkspaceNotFound />;
+          const scriptFile = episode.script_file?.replace(/^scripts\//, "");
+          const script = scriptFile ? (currentScripts[scriptFile] ?? null) : null;
+          return (
+            <LazyBoundary variant="pane">
+              <CustomStudioPage
+                key={`${currentProjectName}:${episode.episode}`}
+                projectName={currentProjectName}
+                episode={episode.episode}
+                projectData={currentProjectData}
+                script={script}
+                scriptFile={scriptFile}
+                onRefreshProject={refreshAfterAction}
+              />
+            </LazyBoundary>
+          );
+        })()}
       </Route>
 
       <Route path={`/${WORKSPACE_ROUTE_EPISODES}`}>
@@ -420,7 +451,7 @@ export function StudioCanvasRouter() {
       </Route>
 
       <Route path="/story">
-        {demoMode || sourceImport || currentProjectData?.content_mode !== "drama" ? <Redirect to="/" /> : (
+        {demoMode || sourceImport || customCreation || currentProjectData?.content_mode !== "drama" ? <Redirect to="/" /> : (
           <LazyBoundary variant="pane">
             <StoryPlanningCanvas key={currentProjectName} projectName={currentProjectName} />
           </LazyBoundary>

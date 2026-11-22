@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from PIL import Image
 
@@ -25,7 +25,7 @@ from lib.artifacts.artifact_activation import (
     bind_artifact_input_claims_to_content_digests,
     resolve_usable_episode_script_input,
 )
-from lib.artifacts.artifact_input_claims import resolve_usable_storyboard_video_slots
+from lib.artifacts.artifact_input_claims import resolve_usable_storyboard_video_reference_images
 from lib.artifacts.artifact_manifest import (
     ArtifactBasisDescriptor,
     compose_video_artifact_basis,
@@ -50,7 +50,6 @@ from lib.config.service import DEFAULT_VIDEO_POLL_TIMEOUT_SECONDS
 from lib.db.base import DEFAULT_USER_ID
 from lib.generation.execution_checkpoint import (
     ProviderMediaInput,
-    ProviderMediaRole,
     StagedProviderMedia,
     StoryboardSubmissionCheckpoint,
     checkpoint_version_metadata,
@@ -72,7 +71,7 @@ from lib.generation.video_request_facts import (
 from lib.infra.async_thread import run_sync_transaction
 from lib.infra.content_digest import sha256_file
 from lib.infra.path_safety import safe_join
-from lib.infra.thumbnail import extract_video_last_frame, extract_video_thumbnail
+from lib.infra.thumbnail import extract_video_thumbnail
 from lib.project.asset_derivatives import DERIVATIVE_ASSET_TYPE, DERIVATIVE_TASK_TYPE
 from lib.project.asset_types import (
     ASSET_SPECS,
@@ -86,9 +85,15 @@ from lib.project.project_manager import (
     get_project_manager,
     resolve_episode_script_binding,
 )
+from lib.project.project_schema import resolve_creation_mode
 from lib.project.resource_paths import CHARACTER_DERIVATIVE_RESOURCE_TYPE, resource_relative_path
 from lib.prompts.model_specs import resolve_video_prompt_spec
-from lib.prompts.prompt_utils import VideoReferenceLabel, render_storyboard_video_prompt
+from lib.prompts.prompt_utils import (
+    VideoReferenceLabel,
+    build_custom_video_action,
+    render_storyboard_video_prompt,
+)
+from lib.prompts.reference_material_skill import read_reference_material_skill_for_model
 from lib.script.factory_episode import require_factory_script
 from lib.script.grid.keyframe_parser import (
     keyframe_reference_problems,
@@ -104,11 +109,9 @@ from lib.script.script_editor import resolve_items
 from lib.script.script_models import resolve_content_mode
 from lib.script.script_skeleton import SKELETON_ENTITY_TYPES, SKELETON_ITEM_LABEL_KEYS, resolve_script_kind
 from lib.script.storyboard_sequence import (
-    StoryboardVideoAssetImage,
-    apply_storyboard_frame_mode,
     find_storyboard_item,
     get_storyboard_items,
-    require_confirmed_storyboard_grid,
+    resolve_confirmed_storyboard_reference_slots,
     resolve_storyboard_video_asset_images,
     split_storyboard_video_asset_images,
     storyboard_motion_prompt_item_problem,
@@ -147,6 +150,7 @@ from server.services.currency.video_artifact_currency import (
     complete_video_artifact_commit,
     freeze_video_speech_facts,
 )
+from server.services.shot_grid_model import project_video_backend, resolve_shot_grid_model_budget
 from server.services.tasks.derivative_sheet_tasks import execute_character_derivative_task
 from server.services.tasks.formal_image_commit import (
     FormalImageCommitOutcome,
@@ -958,13 +962,17 @@ async def execute_video_task(
         script_kind,
         _script,
         script_input,
-        storyboard_items,
-        storyboard_id_field,
+        _storyboard_items,
+        _storyboard_id_field,
     ) = await asyncio.to_thread(_load)
     # 执行期始终从正式剧本重建可变视觉意图，任务快照和内部调用参数都不能覆盖。
-    if problem := storyboard_motion_prompt_item_problem(project, item):
+    # 视频输入固定为资产图 + 唯一动态分镜提示词 + 本镜已确认 K 帧；帧模式恒为参考图。
+    if payload.get("frame_mode", "reference") != "reference":
+        raise ValueError("storyboard video only supports the reference-image frame mode")
+    custom_mode = resolve_creation_mode(project) == "custom"
+    custom_style = project.get("style") if custom_mode and isinstance(project.get("style"), str) else None
+    if not custom_mode and (problem := storyboard_motion_prompt_item_problem(project, item)):
         raise ValueError(f"storyboard motion prompt is invalid: {problem}")
-    require_confirmed_storyboard_grid(item, resource_id)
     # lane 归桶按项目生成模式与固定 reference 帧模式求值，与提交入口（``generate_video``）同源。
     execution_payload = without_video_execution_identity(payload) if task_id is not None else payload
     ctx = await resolve_generation_context(
@@ -993,77 +1001,69 @@ async def execute_video_task(
     model_name = ctx.video.backend_model
     supported_durations = list(request_facts.allowed_durations)
     resolution = request_facts.resolution
-    # 按目标模型规范投影唯一动态分镜提示词：H3 等方言需要 [Shot N] / 时间码 / 逐镜运镜，
-    # 直接把「【镜头N｜景别】0-3秒」原文塞给它会让它退回通用格式。
+    # 按目标模型规范投影唯一动态分镜提示词：H3 等方言需要 [Shot N] / 时间码 / 逐镜运镜。
+    # 自定义创作同样套目标模型规范：手写正文先投影成时间分段 action，方言才能按段输出；
+    # 项目画风作为 Style 行并入正文，不因手写而丢失。
     prompt_spec = resolve_video_prompt_spec(registry_provider_id, model_name, declared=ctx.video.prompt_spec)
-    prompt = resolve_storyboard_video_prompt(item, prompt_spec)
-    requested_visual_prompt = copy.deepcopy(prompt)
+    prompt = item.get("image_prompt") if custom_mode else resolve_storyboard_video_prompt(item, prompt_spec)
+    requested_visual_prompt = (
+        build_custom_video_action(prompt, style=custom_style)
+        if custom_mode and isinstance(prompt, str)
+        else copy.deepcopy(prompt)
+    )
 
     artifact_episode = script_input.episode
     formal_input_claims: list[ArtifactInputClaim] = [script_input.claim]
     currency_resolver = active_artifact_currency_resolver(project_path, project)
+    # 视频输入固定为「资产图 + 唯一动态分镜提示词 + 已确认 K 帧」：本镜自己的 K0…Kn
+    # 按参考图下发，不发首尾帧或上一镜末帧。宫格未确认时准入已拒绝，执行期再确认一次。
+    provider_start_image = None
+    provider_end_image = None
+    reference_limit = getattr(request_facts, "max_reference_images", 0) or 0
     slots = await asyncio.to_thread(
-        resolve_usable_storyboard_video_slots,
+        resolve_confirmed_storyboard_reference_slots,
+        project_path=project_path,
+        resource_id=resource_id,
+        item=item,
+    )
+    # 宫格/切格共享整张宫格图的正式身份，执行期把这次输入写进 claim 复检。
+    await asyncio.to_thread(
+        resolve_usable_storyboard_video_reference_images,
         project_path=project_path,
         project=project,
-        episode=artifact_episode,
+        episode=script_input.episode,
         resource_id=resource_id,
-        items=storyboard_items,
-        id_field=storyboard_id_field,
+        item=item,
         resolver=currency_resolver,
         claims=formal_input_claims,
     )
-    frame_mode = payload.get("frame_mode", "reference")
-    if frame_mode != "reference":
-        raise ValueError("storyboard video only supports reference frame mode")
-    slots = apply_storyboard_frame_mode(slots, "reference")
-    frozen_frames = await asyncio.to_thread(
-        storyboard_frame_evidence,
-        slots,
+    asset_images = await asyncio.to_thread(
+        resolve_storyboard_video_asset_images,
         project_path=project_path,
-        items=storyboard_items,
-        id_field=storyboard_id_field,
+        project=project,
+        item=item,
     )
-    if slots.reference_only:
-        # 参考图模式：所有帧按序作为 reference_image，不发首/尾帧。
-        provider_start_image = None
-        provider_end_image = None
-        reference_images = [frame.path for _, frame in slots.frames]
-    else:
-        provider_start_image = slots.start.path
-        if slots.start.kind == "video_last_frame":
-            tail_path = safe_join(project_path, f".cache/video-continuity/{sha256_file(slots.start.path)}.png")
-            if await extract_video_last_frame(slots.start.path, tail_path) is None:
-                raise ValueError("previous video ending frame could not be extracted")
-            provider_start_image = tail_path
-        provider_end_image = slots.end.path if slots.end is not None else None
-        reference_images = [frame.path for frame in slots.references]
-    # 参考图模式下资产图随请求进 reference_images（首帧 / 尾帧模式不能叠加，故只在此模式加）。
-    # 数组顺序 = 编号顺序：资产图在前、K 帧在后；编号与实际发出的序列同源。
-    frame_reference_images = list(reference_images)
-    video_references: list[VideoReferenceLabel] = []
-    selected_assets: list[StoryboardVideoAssetImage] = []
-    dropped_assets: list[StoryboardVideoAssetImage] = []
-    reference_limit = 0
-    if slots.reference_only:
-        asset_images = resolve_storyboard_video_asset_images(project_path=project_path, project=project, item=item)
-        reference_limit = getattr(request_facts, "max_reference_images", 0) or 0
-        selected_assets, dropped_assets = split_storyboard_video_asset_images(
-            asset_images,
-            max_reference_images=reference_limit,
-            frame_count=len(frame_reference_images),
+    selected_assets, dropped_assets = split_storyboard_video_asset_images(
+        asset_images,
+        max_reference_images=reference_limit,
+        frame_count=len(slots.frames),
+    )
+    reference_images = [
+        *(path for _kind, _name, path in selected_assets),
+        *(frame.path for _role, frame in slots.frames),
+    ]
+    if reference_limit and len(reference_images) > reference_limit:
+        raise ValueError(
+            f"storyboard video reference images exceed the model limit: {len(reference_images)} > {reference_limit}"
         )
-        if selected_assets:
-            reference_images = [path for _kind, _name, path in selected_assets] + frame_reference_images
-        video_references = [VideoReferenceLabel(name, kind) for kind, name, _path in selected_assets] + [
-            VideoReferenceLabel(f"K{frame.keyframe_index}", "keyframe")
-            for _role, frame in slots.frames
-            if frame.keyframe_index is not None
-        ]
-    # 产物依据仍取这条分镜自己的首帧（K0 / 上一镜末帧），不能取数组第一张——参考图模式下
-    # 数组最前面是资产图，那是主体锚点，不是这条分镜的画面依据。
-    first_storyboard = slots.frames[0][1].path if slots.frames else slots.start.path
-    basis_storyboard_image = provider_start_image or first_storyboard
+    video_references: list[VideoReferenceLabel] = [
+        VideoReferenceLabel(name, kind) for kind, name, _path in selected_assets
+    ]
+    video_references.extend(
+        VideoReferenceLabel(f"K{frame.keyframe_index}", "keyframe")
+        for _role, frame in slots.frames
+        if frame.keyframe_index is not None
+    )
     audio_inputs = await asyncio.to_thread(
         resolve_storyboard_audio_inputs,
         project=project,
@@ -1074,6 +1074,9 @@ async def execute_video_task(
     )
     reference_audio_files = list(audio_inputs.paths)
     asset_links = storyboard_asset_links(project, item, project_name)
+    # 旁白交给视频模型的条件只有一条：本次请求的成片听得到声音。模型不产音或本集关了音频，
+    # 把旁白写进提示词只会被模型演成画面人物的台词，那时旁白仍走 TTS / 后期配音。
+    include_narration = VoiceRenderSettings.from_request_facts(request_facts).carries_narration
     prompt_text = render_storyboard_video_prompt(
         prompt,
         item,
@@ -1087,17 +1090,21 @@ async def execute_video_task(
         spec=prompt_spec,
         references=video_references or None,
         language=project.get("source_language") if isinstance(project.get("source_language"), str) else None,
+        include_narration=include_narration,
+        custom_style=custom_style,
+        custom_mode=custom_mode,
     )
+    # 本镜已确认 K 帧随请求下发；正文越界引用仍要在计费前拦下。
     if problems := keyframe_reference_problems(prompt_text, slots.cell_count):
         raise ValueError(f"storyboard motion prompt references unavailable keyframes: {', '.join(problems)}")
     aspect_ratio = get_aspect_ratio(project, "videos")
     seed = payload.get("seed")
 
-    def _visual_basis_digest_for(storyboard_image: Path, end_frame_image: Path | None) -> str:
+    def _visual_basis_digest_for() -> str:
         return build_storyboard_video_visual_basis(
             prompt=requested_visual_prompt,
-            storyboard_image=storyboard_image,
-            end_frame_image=end_frame_image,
+            storyboard_image=None,
+            end_frame_image=None,
             aspect_ratio=aspect_ratio,
             provider_id=registry_provider_id,
             model_id=model_name,
@@ -1116,11 +1123,20 @@ async def execute_video_task(
             reference_audio_files=reference_audio_files,
             reference_audio_speakers=audio_inputs.speakers,
             reference_audio_targets=audio_inputs.targets,
-            frame_evidence=frozen_frames,
+            frame_evidence=[
+                *storyboard_asset_image_evidence(selected_assets),
+                *storyboard_frame_evidence(
+                    slots,
+                    project_path=project_path,
+                    items=_storyboard_items,
+                    id_field=_storyboard_id_field,
+                ),
+            ],
+            include_narration=include_narration,
         ).digest
 
     def _current_visual_basis_digest() -> str:
-        return _visual_basis_digest_for(basis_storyboard_image, provider_end_image)
+        return _visual_basis_digest_for()
 
     visual_basis_digest = await asyncio.to_thread(_current_visual_basis_digest)
 
@@ -1157,15 +1173,8 @@ async def execute_video_task(
 
     async def _admit_before_submit() -> Mapping[str, object] | None:
         await asyncio.to_thread(assert_current_artifact_input_claims_usable, project_path, formal_input_claims)
-        current_frames = await asyncio.to_thread(
-            storyboard_frame_evidence,
-            slots,
-            project_path=project_path,
-            items=storyboard_items,
-            id_field=storyboard_id_field,
-        )
-        if current_frames != frozen_frames:
-            raise ValueError("video frame inputs changed before submission")
+        if any(sha256_file(path) != digest for path, digest in frozen_assets):
+            raise ValueError("video asset inputs changed before submission")
         current_project = await asyncio.to_thread(get_project_manager().load_project, project_name)
         current_audio = await asyncio.to_thread(
             resolve_storyboard_audio_inputs,
@@ -1190,6 +1199,9 @@ async def execute_video_task(
             language=current_project.get("source_language")
             if isinstance(current_project.get("source_language"), str)
             else None,
+            include_narration=include_narration,
+            custom_style=custom_style,
+            custom_mode=custom_mode,
         )
         if current_rendered != prompt_text or current_audio != audio_inputs:
             raise ValueError("video asset or voice inputs changed before submission")
@@ -1198,6 +1210,7 @@ async def execute_video_task(
         return None
 
     frozen_audio = [(path, sha256_file(path)) for path in reference_audio_files]
+    frozen_assets = [(path, sha256_file(path)) for path in reference_images]
     checkpoint_hook: Callable[[], Awaitable[Mapping[str, object] | None]] | None = _admit_before_submit
     staged_media: tuple[StagedProviderMedia, ...] = ()
     if task_id is not None:
@@ -1209,6 +1222,8 @@ async def execute_video_task(
             characters=project.get("characters"),
             include_voice_styles=not ctx.video.is_silent,
             reference_audio_paths=dict(zip(audio_inputs.speakers, audio_inputs.paths, strict=True)),
+            # 与提示词同一开关：旁白进了请求就必须进声音依据，改旁白文字才会让视频判过期。
+            include_narration=include_narration,
         )
         artifact_duration_basis = build_video_duration_basis(duration_seconds)
         artifact_duration_tiers = tuple(
@@ -1219,66 +1234,26 @@ async def execute_video_task(
                 }
             )
         )
-        media_inputs: list[ProviderMediaInput] = []
-        if slots.reference_only:
-            frames = list(slots.frames)
-            if len(frames) != len(frame_reference_images):
-                raise ValueError(
-                    f"reference frame/images mismatch: frames={len(frames)} images={len(frame_reference_images)}"
-                )
-            media_inputs.extend(
-                ProviderMediaInput(
-                    path=path,
-                    role="reference_image",
-                    logical_type=kind,
-                    logical_name=name,
-                    kind="asset_sheet",
-                )
-                for kind, name, path in selected_assets
+        media_inputs: list[ProviderMediaInput] = [
+            ProviderMediaInput(
+                path=path,
+                role="reference_image",
+                logical_type=kind,
+                logical_name=name,
+                kind="asset_sheet",
             )
-            media_inputs.extend(
-                ProviderMediaInput(
-                    path=frame_reference_images[index],
-                    role=cast(ProviderMediaRole, role),
-                    logical_type="storyboard_grid",
-                    logical_name=f"{resource_id}:K{frame.keyframe_index}",
-                    kind=f"grid_cell_{frame.keyframe_index}" if frame.keyframe_index is not None else "storyboard",
-                )
-                for index, (role, frame) in enumerate(frames)
+            for kind, name, path in selected_assets
+        ]
+        media_inputs.extend(
+            ProviderMediaInput(
+                path=frame.path,
+                role="reference_image",
+                logical_type="storyboard",
+                logical_name=f"K{frame.keyframe_index}",
+                kind=frame.kind,
             )
-        else:
-            assert provider_start_image is not None
-            media_inputs.append(
-                ProviderMediaInput(
-                    path=provider_start_image,
-                    role="start_image",
-                    logical_type="video" if slots.start.kind == "video_last_frame" else "storyboard",
-                    logical_name=slots.start.resource_id,
-                    kind=slots.start.kind
-                    if slots.start.keyframe_index is None
-                    else f"grid_cell_{slots.start.keyframe_index}",
-                )
-            )
-            media_inputs.extend(
-                ProviderMediaInput(
-                    path=image,
-                    role="reference_image",
-                    logical_type="storyboard_grid",
-                    logical_name=f"{resource_id}:K{frame.keyframe_index}",
-                    kind=f"grid_cell_{frame.keyframe_index}",
-                )
-                for frame, image in zip(slots.references, reference_images, strict=True)
-            )
-            if provider_end_image is not None:
-                media_inputs.append(
-                    ProviderMediaInput(
-                        path=provider_end_image,
-                        role="end_image",
-                        logical_type="storyboard",
-                        logical_name=resource_id,
-                        kind=f"grid_cell_{slots.end.keyframe_index}" if slots.end is not None else "last_frame",
-                    )
-                )
+            for _role, frame in slots.frames
+        )
         media_inputs.extend(
             ProviderMediaInput(
                 path=path,
@@ -1296,13 +1271,7 @@ async def execute_video_task(
                 bind_artifact_input_claims_to_content_digests(
                     resolver=currency_resolver,
                     claims=formal_input_claims,
-                    content_digests={
-                        **{media.source_locator: media.sha256 for media in staged_media},
-                        **{
-                            frame.path.relative_to(project_path).as_posix(): str(evidence["sha256"])
-                            for (_, frame), evidence in zip(slots.frames, frozen_frames, strict=True)
-                        },
-                    },
+                    content_digests={media.source_locator: media.sha256 for media in staged_media},
                 )
             )
             staged_start = next((media for media in staged_media if media.role == "start_image"), None)
@@ -1327,19 +1296,26 @@ async def execute_video_task(
                 for media in staged_media
                 if media.role == "reference_audio"
             ]
-            visual_basis_digest = await asyncio.to_thread(
-                _visual_basis_digest_for, basis_storyboard_image, provider_end_image
-            )
+            visual_basis_digest = await asyncio.to_thread(_visual_basis_digest_for)
             artifact_visual_basis = await asyncio.to_thread(
                 lambda: build_storyboard_video_artifact_visual_basis(
                     resource_id=resource_id,
                     visual_prompt=requested_visual_prompt,
-                    storyboard_image=basis_storyboard_image,
-                    end_frame_image=provider_end_image,
+                    storyboard_image=None,
+                    end_frame_image=None,
                     aspect_ratio=aspect_ratio,
-                    frame_evidence=[*storyboard_asset_image_evidence(selected_assets), *frozen_frames],
+                    frame_evidence=[
+                        *storyboard_asset_image_evidence(selected_assets),
+                        *storyboard_frame_evidence(
+                            slots,
+                            project_path=project_path,
+                            items=_storyboard_items,
+                            id_field=_storyboard_id_field,
+                        ),
+                    ],
                     asset_links=asset_links,
-                    include_reference_assets=True,
+                    asset_only=True,
+                    reference_keyframes=True,
                 )
             )
             artifact_video_basis = compose_video_artifact_basis(
@@ -1415,7 +1391,7 @@ async def execute_video_task(
         trim_warning := storyboard_video_asset_trim_warning(
             dropped_assets,
             limit=reference_limit,
-            frame_count=len(frame_reference_images),
+            frame_count=len(slots.frames),
         )
     ) is not None:
         warnings.append(trim_warning)
@@ -1680,6 +1656,23 @@ async def execute_shot_grid_task(
             frames = list(parse_scene_shots(shot_scene_text(shot)).shots)
         except ValueError as exc:
             raise ValueError(f"shot grid scene has no shot sequence: {grid.shot_id}") from exc
+        # 参考素材按目标视频模型取景：K 帧与资产图共享名额，K 帧是否被当作首尾帧随模型变化。
+        budget = await resolve_shot_grid_model_budget(project=project, project_path=project_path, item=shot)
+        model_facts = budget.model.facts_text(grid.rows * grid.cols) if budget.model is not None else None
+        if budget.model is not None:
+            grid.video_backend = budget.model.backend
+        # 参考素材写作 skill 按目标视频模型选择、每次出图前现读：改完下一次生成立即生效。
+        # 能力解析失败时仍按项目声明的模型选 skill，只是拿不到名额与首尾帧事实。
+        provider_id, model_id = project_video_backend(project)
+        if budget.model is not None:
+            provider_id, model_id = budget.model.provider_id, budget.model.model_id
+        reference_skill, skill_selection = await asyncio.to_thread(
+            read_reference_material_skill_for_model,
+            project_path,
+            provider_id=provider_id,
+            model_id=model_id,
+        )
+        grid.reference_skill = skill_selection.rel_path
         # 留证按本次实际使用的文本回填：换过整图之后，旧的切格结果全部作废。
         grid.cells = shot_grid_cells(frames, grid.rows, grid.cols)
         grid.scene_revision = scene_revision_of(shot_scene_text(shot))
@@ -1725,6 +1718,9 @@ async def execute_shot_grid_task(
                 style=generation_input.semantics.style,
                 style_description=generation_input.semantics.style_description,
                 scene=shot_scene_text(shot),
+                model_facts=model_facts,
+                reference_skill=reference_skill,
+                anchor_cells=frames,
                 references=frozen.references.visual_references,
             )
             await asyncio.to_thread(assert_current_artifact_input_claims_usable, project_path, frozen.claims)

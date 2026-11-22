@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from lib.artifacts.version_manager import VersionManager
+from lib.artifacts.video_artifact_facts import current_video_carries_narration
 from lib.bgm.library import read_bgm_library
 from lib.edit_timeline.errors import EditTimelineError
 from lib.edit_timeline.model import MICROSECONDS_PER_SECOND, seconds_to_microseconds
@@ -23,15 +24,18 @@ from lib.speech.speech_composition import SpeechMode, admit_script_unit, speech_
 
 @dataclass(frozen=True, slots=True)
 class ScriptUnit:
-    """脚本里的一个视频单元及其发声归属；归属判不出（混合发声、待重新规划）时为 None。
+    """脚本里的一个视频单元及其发声归属；归属判不出（待重新规划、解析失败）时为 None。
 
-    ``subtitle_text`` 是该单元台词与画外音的原文，字幕草稿由它切分而来。
+    ``has_narrator`` 表示这一单元有旁白文本——台词与画外音并存的单元同样是 ``True``，旁白
+    仍需要一个交付方（视频原生音轨、TTS 或后期配音）。``subtitle_text`` 是该单元台词与
+    画外音的原文，字幕草稿由它切分而来。
     """
 
     unit_id: str
     speech_mode: SpeechMode | None
     scripted_duration_us: int
     subtitle_text: str = ""
+    has_narrator: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,11 +51,16 @@ class EpisodeScriptUnits:
 
 @dataclass(frozen=True, slots=True)
 class UnitMedia:
-    """视频单元的 current 媒体：没有可用视频时 ``video_version`` 为 None；时长探测不出时为 None。"""
+    """视频单元的 current 媒体：没有可用视频时 ``video_version`` 为 None；时长探测不出时为 None。
+
+    ``video_carries_narration`` 表示当前视频本身已由视频模型念出旁白（取自该版本的产物依据），
+    这样的单元不需要再挂独立旁白配音，也不该报 ``narration_missing``。
+    """
 
     video_version: int | None
     video_duration_us: int | None
     narration_duration_us: int | None
+    video_carries_narration: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +122,7 @@ def load_episode_script_units(projects: ProjectManager, project_name: str, episo
                 speech_mode=admission.mode,
                 scripted_duration_us=seconds_to_microseconds(item_duration(kind, item)),
                 subtitle_text="\n".join(utterance.text for utterance in admission.preparation.utterances),
+                has_narrator=admission.preparation.has_narrator,
             )
         )
     return EpisodeScriptUnits(episode=episode, kind=kind, units=tuple(units))
@@ -140,14 +150,16 @@ async def _duration_us(path: Path | None, *, video: bool) -> int | None:
 async def _unit_media(project_path: Path, versions: VersionManager, resource_type: str, unit_id: str) -> UnitMedia:
     video = await asyncio.to_thread(_current_file, project_path, versions, resource_type, unit_id)
     narration = await asyncio.to_thread(_current_file, project_path, versions, "audio", unit_id)
-    video_duration, narration_duration = await asyncio.gather(
+    video_duration, narration_duration, video_carries_narration = await asyncio.gather(
         _duration_us(video[1] if video else None, video=True),
         _duration_us(narration[1] if narration else None, video=False),
+        asyncio.to_thread(current_video_carries_narration, versions, resource_type, unit_id),
     )
     return UnitMedia(
         video_version=video[0] if video else None,
         video_duration_us=video_duration,
         narration_duration_us=narration_duration,
+        video_carries_narration=video_carries_narration,
     )
 
 

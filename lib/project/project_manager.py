@@ -2419,7 +2419,7 @@ class ProjectManager:
         `narration` 是旁白交付配置字段（交付方式与 TTS 快照，见 `lib.speech.narration_config`），
         缺省为后期配音；TTS 配音必须带完整快照。
 
-        `creation_mode` 是剧本来源（`ai_original` / `source_import`，见
+        `creation_mode` 是剧本来源（`ai_original` / `source_import` / `custom`，见
         `lib.project.project_schema`），创建入口写入、之后不可变；缺省 AI 原创。它只允许由本参数
         写入，`extras` 不得覆盖。
         """

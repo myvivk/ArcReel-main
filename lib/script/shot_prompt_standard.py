@@ -878,6 +878,26 @@ def _shared_characters(left: ShotBlock, right: ShotBlock, character_names: Colle
     return bool(left_names & right_names)
 
 
+#: 原文锚写明不动的信号；命中后再看提示词是否补了位移。
+_IMMOBILE_ANCHOR = re.compile(r"原地不动|站定|如木桩|纹丝不动|没有挪动|没有移动")
+_DISPLACEMENT = re.compile(r"退开|后退|退步|转身|走动|走过|上前|走到|后脚跟|迈步|跨步|绕到|绕过")
+
+
+def immobile_anchor_displacement_problem(source_text: str, scene_text: str) -> str | None:
+    """原文锚写明人物不动，但提示词补了位移（半自动启发式）。
+
+    只看动作词，不判断位移属于谁；命中后交给返修/人工复核，避免把「站定」写成「退开半步」。
+    """
+
+    anchor = _IMMOBILE_ANCHOR.search(source_text or "")
+    if anchor is None:
+        return None
+    hit = _DISPLACEMENT.search(scene_text or "")
+    if hit is None:
+        return None
+    return f"原文锚写明「{anchor.group(0)}」，但提示词出现位移「{hit.group(0)}」；删掉位移，只保留原地反应"
+
+
 def _lint_tokens(text: str, registered: set[str], allowed: set[str]) -> str | None:
     if _GENERIC_PREFIX.search(text):
         return "禁止「角色@/场景@」这类泛化前缀，引用须写成「名字@[登记名]」"
@@ -906,6 +926,7 @@ __all__ = [
     "dialogue_line_problem",
     "dialogue_lines",
     "handoff_problem",
+    "immobile_anchor_displacement_problem",
     "lint_shot_prompt",
     "mention_names",
     "reference_tokens",

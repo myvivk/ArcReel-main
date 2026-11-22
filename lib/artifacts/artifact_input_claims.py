@@ -296,6 +296,7 @@ def resolve_usable_storyboard_video_inputs(
     item: dict[str, object],
     resolver: ArtifactCurrencyResolver | None = None,
     claims: list[ArtifactInputClaim] | None = None,
+    use_grid: bool = True,
 ) -> tuple[Path, Path | None]:
     """Resolve video inputs and retain Manifest recheck evidence."""
 
@@ -305,13 +306,14 @@ def resolve_usable_storyboard_video_inputs(
         project_path=project_path,
         resource_id=resource_id,
         item=item,
+        use_grid=use_grid,
     )
     if resolver is None:
         resolver = active_artifact_currency_resolver(project_path, project)
     storyboard_rel = storyboard_file.relative_to(project_path).as_posix()
     assets = item.get("generated_assets")
     grid = assets.get("shot_grid") if isinstance(assets, Mapping) else None
-    if isinstance(grid, Mapping) and isinstance(grid.get("composite_path"), str):
+    if use_grid and isinstance(grid, Mapping) and isinstance(grid.get("composite_path"), str):
         storyboard_rel = grid["composite_path"]
     if not artifact_input_is_usable(
         resolver=resolver,
@@ -332,6 +334,7 @@ def resolve_usable_storyboard_video_reference_images(
     item: dict[str, object],
     resolver: ArtifactCurrencyResolver | None = None,
     claims: list[ArtifactInputClaim] | None = None,
+    use_grid: bool = True,
 ) -> tuple[Path, ...]:
     """Resolve and validate the complete ordered storyboard reference sequence."""
     if type(episode) is not int or episode < 1:
@@ -340,13 +343,14 @@ def resolve_usable_storyboard_video_reference_images(
         project_path=project_path,
         resource_id=resource_id,
         item=item,
+        use_grid=use_grid,
     )
     if resolver is None:
         resolver = active_artifact_currency_resolver(project_path, project)
     key = ArtifactKey.episode_storyboard(episode, resource_id)
     assets = item.get("generated_assets")
     grid = assets.get("shot_grid") if isinstance(assets, Mapping) else None
-    composite = grid.get("composite_path") if isinstance(grid, Mapping) else None
+    composite = grid.get("composite_path") if use_grid and isinstance(grid, Mapping) else None
     # 切图共享整张宫格图的正式身份；同一分镜只有一个 Manifest 认领。
     relatives = (
         [composite] if isinstance(composite, str) else [image.relative_to(project_path).as_posix() for image in images]
@@ -372,18 +376,36 @@ def resolve_usable_storyboard_video_slots(
     resource_id: str,
     resolver: ArtifactCurrencyResolver | None = None,
     claims: list[ArtifactInputClaim] | None = None,
+    use_previous: bool = True,
+    use_grid: bool = True,
 ) -> StoryboardVideoSlots:
-    """Claim the current grid used by the fixed reference-video request."""
+    """Claim the current image used by the fixed reference-video request."""
     if type(episode) is not int or episode < 1:
         raise ValueError("script episode must be a positive integer")
     if resolver is None:
         resolver = active_artifact_currency_resolver(project_path, project)
     slots = resolve_storyboard_video_slots(
-        project_path=project_path, items=items, id_field=id_field, resource_id=resource_id
+        project_path=project_path,
+        items=items,
+        id_field=id_field,
+        resource_id=resource_id,
+        use_previous=use_previous,
+        use_grid=use_grid,
     )
     resolved = find_storyboard_item(items, id_field, resource_id)
     assert resolved is not None
-    if slots.cell_count or not slots.continues_previous:
+    if not use_grid:
+        resolve_usable_storyboard_video_reference_images(
+            project_path=project_path,
+            project=project,
+            episode=episode,
+            resource_id=resource_id,
+            item=resolved[0],
+            resolver=resolver,
+            claims=claims,
+            use_grid=False,
+        )
+    elif slots.cell_count or not slots.continues_previous:
         resolve_usable_storyboard_video_reference_images(
             project_path=project_path,
             project=project,

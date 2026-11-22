@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -47,6 +48,28 @@ def load_json_or_none(path: Path) -> Any | None:
         return None
 
 
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 6) -> None:
+    """Windows 上目标文件可能正被另一个线程/进程短暂读取。
+
+    ``os.replace`` 在目标文件有未共享删除的打开句柄时会抛 ``PermissionError``（WinError 5）
+    或 ``OSError``（WinError 32）。这些读取通常只有毫秒级，重试几次即可完成原子替换；
+    其他错误不吞，原样上抛。
+    """
+    delay = 0.05
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in {5, 32} or attempt + 1 >= attempts:
+                raise
+        time.sleep(delay)
+        delay = min(delay * 2, 0.5)
+
+
 def atomic_write_json(path: Path, data: Any) -> None:
     """同目录 tempfile + os.replace 原子写入 JSON。"""
     tmp_path: Path | None = None
@@ -61,7 +84,7 @@ def atomic_write_json(path: Path, data: Any) -> None:
         ) as tmp:
             tmp_path = Path(tmp.name)
             json.dump(data, tmp, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -88,7 +111,7 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None:

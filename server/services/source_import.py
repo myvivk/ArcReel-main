@@ -8,13 +8,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import math
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
+from openai import APITimeoutError
+
+from lib.backends.openai_shared import DEFAULT_OPENAI_TIMEOUT
 from lib.backends.providers import CallPurpose
 from lib.backends.text_backends.base import (
     TextGenerationRequest,
@@ -37,10 +44,10 @@ from lib.project.asset_types import asset_name_comparison_key
 from lib.project.project_change_hints import emit_project_change_hint
 from lib.project.project_manager import ProjectManager
 from lib.project.project_schema import resolve_creation_mode
+from lib.prompts.script_rewrite_skill import ScriptRewriteSkillError, read_script_rewrite_skill
 from lib.prompts.source_import_prompts import (
     SourceImportPromptContext,
     build_source_import_prompt,
-    build_source_import_repair_prompt,
     build_source_readiness_prompt,
 )
 from lib.script.short_drama_import import assets_missing_description
@@ -76,9 +83,6 @@ logger = logging.getLogger(__name__)
 _MAX_REGISTERED_LINES = 20
 _MAX_PREVIOUS_LINES = 20
 
-#: 结构校验失败 / 机检失败最多各返修一次（共 2 次生成）。
-_GENERATION_ATTEMPTS = 2
-
 
 @dataclass(frozen=True, slots=True)
 class SourceImportIssue:
@@ -91,6 +95,32 @@ class SourceImportIssue:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceCapacity:
+    """原文在不拆句、不重复反应的前提下能支撑的画面容量。"""
+
+    supported_beats: int
+    supported_seconds: int
+    target_seconds: int
+    required_beats: int
+    gap_beats: int
+    gap_seconds: int
+    level: str
+    reason: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "supported_beats": self.supported_beats,
+            "supported_seconds": self.supported_seconds,
+            "target_seconds": self.target_seconds,
+            "required_beats": self.required_beats,
+            "gap_beats": self.gap_beats,
+            "gap_seconds": self.gap_seconds,
+            "level": self.level,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class SourceImportValidation:
     """模型评估的原文准入结果；``as_dict`` 即 HTTP 响应体。"""
 
@@ -99,6 +129,7 @@ class SourceImportValidation:
     issues: tuple[SourceImportIssue, ...]
     evidence: tuple[str, ...]
     warnings: tuple[str, ...] = ()
+    capacity: SourceCapacity | None = None
 
     def as_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -109,6 +140,8 @@ class SourceImportValidation:
         }
         if self.warnings:
             payload["warnings"] = list(self.warnings)
+        if self.capacity is not None:
+            payload["capacity"] = self.capacity.as_dict()
         return payload
 
 
@@ -218,8 +251,8 @@ def _require_source_density(text: str, tier: SourceImportTier) -> None:
         "source_import_source_too_thin",
         reason=(
             f"原文约 {source_chars} 字，本档 {tier.target_seconds} 秒至少需要约 "
-            f"{tier.min_spoken_chars} 字口播（按 5 字/秒折算）；"
-            "请补充原文，或把项目单集目标时长调短后再导入"
+            f"{tier.min_spoken_chars} 字口播（内部默认体量策略，且不低于本档按 4 字/秒的预算）；"
+            "请补充原文，或把项目单集目标时长调整到与原文体量匹配的档位后再导入"
         ),
     ).with_diagnostic(
         {
@@ -351,32 +384,59 @@ async def _generate_once(generator: TextGenerator, prompt: str, *, project_name:
         )
     except TextOutputTruncatedError as exc:
         logger.warning("source import output truncated for %s: %s", project_name, exc)
-        raise BadGatewayError("source_import_generation_failed") from exc
+        raise BadGatewayError("source_import_output_truncated").with_diagnostic(
+            "模型输出被截断（超过输出上限）；请缩短原文或改用输出上限更高的文本模型。"
+        ) from exc
     except Exception as exc:
         logger.exception("source import generation failed for %s", project_name)
-        raise BadGatewayError("source_import_generation_failed") from exc
+        # 超时与其它失败分开报：前者要用户换模型/查网络，后者要用户重试。
+        # 只回一个 source_import_generation_failed，Agent 与用户都无从判断该做什么，
+        # 只能去翻代码猜——这正是「失败两次但没人知道为什么」的由来。
+        if isinstance(exc, (TimeoutError, APITimeoutError, httpx.TimeoutException)):
+            raise BadGatewayError("source_import_model_timeout").with_diagnostic(
+                f"文本模型在 {DEFAULT_OPENAI_TIMEOUT.read:g} 秒内没有返回；"
+                f"请检查 {generator.provider_id}/{generator.model} 的连通性，或改用响应更快的模型。"
+            ) from exc
+        raise BadGatewayError("source_import_generation_failed").with_diagnostic(
+            f"文本模型调用失败（{type(exc).__name__}）：{_short_error(exc)}"
+        ) from exc
     return result.text
 
 
-def _machine_failures(
+def _short_error(exc: BaseException, *, limit: int = 180) -> str:
+    """异常的简短可读描述：给用户看，不倾倒完整堆栈。"""
+
+    text = str(exc).replace("\r", " ").replace("\n", " ").strip()
+    if not text:
+        text = type(exc).__name__
+    return text if len(text) <= limit else f"{text[:limit]}…"
+
+
+def _machine_issues(
     markdown: str,
     tier: SourceImportTier,
     previous: PreviousEpisodeContext,
 ) -> list[QualityIssue]:
-    # E12 是工厂稿的 2 秒/拍密度门（ceil(秒数/2) 拍）。导入原文按 12–15 秒一段组织、
-    # 动作写自然段，拍数天然远低于该阈值；这条由改写提示词自己的拍数区间约束，不再回带。
-    # E1 是工厂稿「对白 + 动作 + 断章画面」的正文体量门（标准档 350~500）。导入路径的
-    # 口播密度已由 validate_structure 按角色台词/口播字数单独校验；动作行写得具体时
-    # 917 字正文可以只有 498 字口播，继续用 E1 会把合格剧本误判为超长。
-    ignored = {"E12", "E1"}
-    return [
-        issue
-        for issue in check_episode(markdown, profile=tier.name, previous=previous.markdowns)
-        if issue.level == "fail" and issue.code not in ignored
-    ]
+    """机检结果按告警返回，不阻断落盘。
+
+    导入原文的阻塞门只有结构校验（稿子能否被机械分镜解析）。红果节奏指标
+    （E1/E4/E12/E17/E18）与「原文是唯一事实来源」冲突时，以原文为准：这些指标
+    只回带告警，不得靠新增冲突、台词或调序来达标。在导入阶段反复生成既慢，
+    也容易把原文没有的冲突编进来；是否重写由用户决定。
+
+    E1 的正文体量仍按单集时长推导，不沿用工厂档位的 350~500：105 秒档 ≥53 拍、
+    至少 420 字口播时，旧区间必然超上限，会把合格稿误报为超长。
+    """
+
+    return check_episode(
+        markdown,
+        profile=tier.name,
+        previous=previous.markdowns,
+        net_range=tier.body_char_bounds,
+    )
 
 
-async def _generate_with_repair(
+async def _generate_import_script(
     generator: TextGenerator,
     prompt: str,
     *,
@@ -386,34 +446,33 @@ async def _generate_with_repair(
     previous: PreviousEpisodeContext,
     source_chars: int,
 ) -> tuple[str, list[QualityIssue]]:
-    """生成 + 最多一次返修：结构失败阻塞（422），机检失败返修后仍失败则带着告警落盘。"""
+    """只生成一次：不返修、不因校验失败拒绝落盘。
 
-    failures: list[str] = []
-    previous_output = ""
-    for attempt in range(_GENERATION_ATTEMPTS):
-        request_prompt = (
-            prompt if attempt == 0 else build_source_import_repair_prompt(prompt, previous_output, failures)
-        )
-        markdown = await _generate_once(generator, request_prompt, project_name=project_name)
-        structure_failures = validate_structure(
+    导入阶段只负责把原文转成 Markdown，速度优先。结构问题与红果节奏指标都转成
+    告警随稿回带；内容改写与校验留到分镜提示词阶段（那里按分镜逐条返修）。
+    结构告警意味着机械分镜可能解析失败，用户可在看到告警后选择重新导入。
+    """
+
+    markdown = await _generate_once(generator, prompt, project_name=project_name)
+    issues = [
+        QualityIssue(code="STRUCTURE", level="fail", message=message)
+        for message in validate_structure(
             markdown,
             episode=episode,
             tier=tier,
             source_chars=source_chars,
         )
-        if structure_failures:
-            if attempt + 1 >= _GENERATION_ATTEMPTS:
-                raise UnprocessableError("source_import_structure_failed").with_diagnostic(structure_failures)
-            previous_output = markdown
-            failures = structure_failures
-            continue
-        quality = _machine_failures(markdown, tier, previous)
-        if quality and attempt == 0:
-            previous_output = markdown
-            failures = [issue.render() for issue in quality]
-            continue
-        return markdown, quality
-    raise BadGatewayError("source_import_generation_failed")
+    ]
+    issues.extend(_machine_issues(markdown, tier, previous))
+    if issues:
+        # 告警也要进日志：落盘后用户只看到「有几项没达标」，事后排查需要知道具体项。
+        logger.info(
+            "source import warnings for %s ep%s: %s",
+            project_name,
+            episode,
+            "；".join(issue.render() for issue in issues),
+        )
+    return markdown, issues
 
 
 def _warning_dict(issue: QualityIssue) -> dict[str, object]:
@@ -529,7 +588,64 @@ def _save_import(
     )
 
 
-def _parse_readiness_result(raw: str) -> SourceImportValidation:
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def _capacity_from_payload(payload: object, tier: SourceImportTier) -> SourceCapacity | None:
+    """把模型给出的容量估计换算成本档的缺口与等级；缺字段时返回 ``None``。"""
+
+    if not isinstance(payload, dict):
+        return None
+    supported_beats = _positive_int(payload.get("supported_beats"))
+    supported_seconds = _positive_int(payload.get("supported_seconds"))
+    if supported_beats is None or supported_seconds is None:
+        return None
+    required_beats = math.ceil(tier.target_seconds / 2)
+    gap_beats = max(0, required_beats - supported_beats)
+    gap_seconds = max(0, tier.target_seconds - supported_seconds)
+    ratio = supported_seconds / tier.target_seconds if tier.target_seconds > 0 else 1.0
+    level = "insufficient" if ratio < 0.6 else "thin" if ratio < 0.9 else "ok"
+    reason = payload.get("reason")
+    return SourceCapacity(
+        supported_beats=supported_beats,
+        supported_seconds=supported_seconds,
+        target_seconds=tier.target_seconds,
+        required_beats=required_beats,
+        gap_beats=gap_beats,
+        gap_seconds=gap_seconds,
+        level=level,
+        reason=reason.strip() if isinstance(reason, str) else "",
+    )
+
+
+def _capacity_issue(capacity: SourceCapacity) -> SourceImportIssue:
+    return SourceImportIssue(
+        code="CAPACITY",
+        problem=(
+            f"原文可拍内容约 {capacity.supported_beats} 拍 / {capacity.supported_seconds} 秒"
+            f"（不拆句、不重复反应），目标 {capacity.target_seconds} 秒需 {capacity.required_beats} 拍，"
+            f"缺口 {capacity.gap_beats} 拍 / {capacity.gap_seconds} 秒；按现状生成只能靠拆句或重复反应凑拍。"
+        ),
+        suggestion=(
+            f"二选一：① 把本集目标时长降到约 {capacity.supported_seconds} 秒；"
+            f"② 补充约 {capacity.gap_beats} 拍原文事件/台词。"
+            "不要在生成时拆句、给同一反应换人重复或靠旁白凑拍。"
+        ),
+    )
+
+
+def _capacity_warning(capacity: SourceCapacity) -> str:
+    return (
+        f"内容容量：可拍约 {capacity.supported_beats} 拍 / {capacity.supported_seconds} 秒；"
+        f"目标 {capacity.target_seconds} 秒需 {capacity.required_beats} 拍；"
+        f"缺口 {capacity.gap_beats} 拍 / {capacity.gap_seconds} 秒。"
+    )
+
+
+def _parse_readiness_result(raw: str, tier: SourceImportTier) -> SourceImportValidation:
     try:
         payload = json.loads(strip_json_code_fences(raw))
     except (json.JSONDecodeError, TypeError) as exc:
@@ -555,16 +671,72 @@ def _parse_readiness_result(raw: str) -> SourceImportValidation:
             raise BadGatewayError("source_import_validation_failed")
         issues.append(SourceImportIssue(item["code"], item["problem"], item["suggestion"]))
     evidence = tuple(item for item in raw_evidence if isinstance(item, str))
-    warnings = tuple(item.strip() for item in raw_warnings if isinstance(item, str) and item.strip())
+    warnings = [item.strip() for item in raw_warnings if isinstance(item, str) and item.strip()]
     ready = payload["ready"]
+    capacity = _capacity_from_payload(payload.get("capacity"), tier)
+    if capacity is None:
+        logger.warning("source readiness result missing capacity; pre-generation capacity gate is skipped")
+
+    # 容量由服务端换算，避免模型自己把「不够」写成「合格」。不足时直接阻断导入，
+    # 不把缺口留到生成后再用结构/节奏告警暴露。
+    if capacity is not None:
+        warnings = [warning for warning in warnings if not warning.startswith("内容容量：")]
+        warnings.append(_capacity_warning(capacity))
+        if capacity.level != "ok":
+            # 偏薄与不足都在生成前拦下：先让用户选择缩短时长或补原文，不烧一轮生成。
+            ready = False
+            if not any(issue.code == "CAPACITY" for issue in issues):
+                issues.append(_capacity_issue(capacity))
+            headline = "不足以撑起本集" if capacity.level == "insufficient" else "偏薄"
+            summary = (
+                f"主要问题：原文内容{headline}（约 {capacity.supported_seconds} 秒 / "
+                f"{capacity.supported_beats} 拍，目标 {capacity.target_seconds} 秒需 "
+                f"{capacity.required_beats} 拍）。先缩短时长或补原文，再生成。"
+            )
+
     if (ready and issues) or (not ready and not issues):
         raise BadGatewayError("source_import_validation_failed")
-    return SourceImportValidation(ready, summary, tuple(issues), evidence, warnings)
+    return SourceImportValidation(
+        ready,
+        summary,
+        tuple(issues),
+        evidence,
+        tuple(warnings),
+        capacity,
+    )
+
+
+#: 「验证内容」与随后的导入共用一次评估：同一项目、同一原文、同一档位在短时间内复用。
+_READINESS_CACHE_TTL_SECONDS = 600
+_readiness_cache: dict[tuple[str, str, int], tuple[float, SourceImportValidation]] = {}
+
+
+def _readiness_cache_key(project_name: str, text: str, tier: SourceImportTier) -> tuple[str, str, int]:
+    return project_name, hashlib.sha256(text.encode("utf-8")).hexdigest(), tier.target_seconds
+
+
+def _cached_readiness(key: tuple[str, str, int]) -> SourceImportValidation | None:
+    cached = _readiness_cache.get(key)
+    if cached is None:
+        return None
+    created_at, validation = cached
+    if time.monotonic() - created_at > _READINESS_CACHE_TTL_SECONDS:
+        _readiness_cache.pop(key, None)
+        return None
+    return validation
 
 
 async def _assess_source_readiness(
-    *, text: str, tier: SourceImportTier, generator: TextGenerator, project_name: str
+    *,
+    text: str,
+    tier: SourceImportTier,
+    generator: TextGenerator,
+    project_name: str,
+    use_cache: bool = True,
 ) -> SourceImportValidation:
+    key = _readiness_cache_key(project_name, text, tier)
+    if use_cache and (cached := _cached_readiness(key)) is not None:
+        return cached
     prompt = build_source_readiness_prompt(text, tier)
     try:
         result = await generator.generate(
@@ -575,7 +747,9 @@ async def _assess_source_readiness(
     except Exception as exc:
         logger.exception("source readiness assessment failed for %s", project_name)
         raise BadGatewayError("source_import_validation_failed") from exc
-    return _parse_readiness_result(result.text)
+    validation = _parse_readiness_result(result.text, tier)
+    _readiness_cache[key] = (time.monotonic(), validation)
+    return validation
 
 
 async def validate_source_episode(
@@ -628,14 +802,22 @@ async def import_source_episode(
     tier = derive_tier(project.get(EPISODE_TARGET_DURATION_FIELD))
     _require_source_density(text, tier)
     generator = await _create_generator(project_name, user_id)
-    readiness = await _assess_source_readiness(text=text, tier=tier, generator=generator, project_name=project_name)
-    if not readiness.ok:
-        raise UnprocessableError("source_import_source_not_ready").with_diagnostic(readiness.as_dict())
     if await _has_media_artifacts(projects, project_name, entry) and not confirm_artifacts:
         raise ConflictError("source_import_confirmation_required")
 
     if confirm_artifacts and not await _has_media_artifacts(projects, project_name, entry):
         raise ConflictError("source_import_conflict")
+
+    # 生成前先评估原文容量：原文撑不起本档时直接停下并给出缺口与选项，不能先烧一轮
+    # 生成再用结构/节奏告警暴露。「验证内容」刚跑过时复用同一份评估，不重复调用。
+    readiness = await _assess_source_readiness(
+        text=text,
+        tier=tier,
+        generator=generator,
+        project_name=project_name,
+    )
+    if not readiness.ok:
+        raise UnprocessableError("source_import_source_not_ready").with_diagnostic(readiness.as_dict())
 
     previous = await asyncio.to_thread(
         collect_previous_episode_context,
@@ -643,9 +825,19 @@ async def import_source_episode(
         _episode_entries(project),
         episode,
     )
-    prompt = build_source_import_prompt(_prompt_context(project, entry, episode, tier, previous, text))
+    # 原文改剧本只有一份 skill：项目内的 writing-rules.md。每次生成前重新读取，
+    # 用户改完不需要重启或清缓存；文件缺失时由 reader 从内置 profile 播种一次。
+    try:
+        skill = await asyncio.to_thread(read_script_rewrite_skill, project_dir)
+    except ScriptRewriteSkillError as exc:
+        raise UnprocessableError("source_import_skill_unavailable").with_diagnostic(str(exc)) from exc
+    prompt = build_source_import_prompt(
+        _prompt_context(project, entry, episode, tier, previous, text),
+        skill,
+    )
     model = {"provider": generator.provider_id, "model": generator.model}
-    markdown, quality = await _generate_with_repair(
+    # 只生成一次；结构与机检问题都只回带告警，不阻断导入。
+    markdown, quality = await _generate_import_script(
         generator,
         prompt,
         project_name=project_name,
@@ -654,6 +846,18 @@ async def import_source_episode(
         previous=previous,
         source_chars=len(text.strip()),
     )
+    if tier.target_seconds < 90:
+        # 350 字红线把 75 秒档顶到 4.7 字/秒，画面时间被挤压；提示用户改档而不是压字数。
+        quality.append(
+            QualityIssue(
+                code="E19",
+                level="warn",
+                message=(
+                    f"本集目标时长 {tier.target_seconds} 秒与内部默认口播体量预算不匹配；"
+                    "口播被顶到 350 字后画面时间会被挤压，建议把单集目标时长调到至少 90 秒。"
+                ),
+            )
+        )
     return await run_sync_transaction(
         _save_import,
         projects=projects,

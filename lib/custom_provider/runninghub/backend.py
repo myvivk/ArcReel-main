@@ -229,7 +229,7 @@ class RunningHubVideoBackend(ProviderJobIdPersistenceMixin):
                     filename=upload_filename(job_label, "reference_images", path, index),
                 )
             )
-        audio_slots = len(reference_audio_targets(self._definition.get("workflow") or {}))
+        audio_slots = len(reference_audio_targets(self._definition))
         audios: list[str] = []
         for index, path in enumerate((request.reference_audio_files or [])[:audio_slots]):
             audios.append(

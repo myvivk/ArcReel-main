@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from typing import Any
 
 from lib.project.asset_types import asset_name_comparison_key, resolve_asset_key
 from lib.script.shot_prompt_standard import reference_tokens
+from lib.speech.speech_rate import estimate_spoken_seconds
 
 # ---------------------------------------------------------------------------
 # 解析：Markdown → 中间结构
@@ -90,8 +92,8 @@ _NARRATION_HINTS = ("旁白", "画外音", "画外", "内心独白", "心声", "
 #: 剧情驱动的切分窗口（秒）：单幕时长落在 [下限, 上限] 内。
 #:
 #: 导入阶段不读视频供应商能力（用户此时未必已选定生成模型），因此**不做档位吸附**——
-#: 单幕时长由内容节奏决定，档位对齐交给生成期的预检。窗口取 12~15 秒：短剧单幕要装下
-#: 一个完整的往返回合，短于 12 秒会碎成流水账，长于 15 秒单镜头信息量过载。
+#: 单幕时长由内容节奏决定，档位对齐交给生成期的预检。机械分镜只用上限 15 秒（单镜头
+#: 技术上限）；不再强制下限：内容短就短、内容长就多切一段，总时长不按档位目标分摊。
 STORY_SCENE_WINDOW_SECONDS: tuple[int, int] = (12, 15)
 
 
@@ -415,21 +417,166 @@ def build_episode_brief(
 # ---------------------------------------------------------------------------
 
 
-def _build_utterances(beats: list[_Beat]) -> list[dict[str, Any]]:
+#: 动作拍固定秒数；台词按语速估算。机械分镜的时长估算与 utterance 的 ``at`` 锚点共用。
+ACTION_BEAT_SECONDS = 2.0
+
+
+def beat_seconds(beat: _Beat) -> float:
+    """一拍的大致秒数：台词按语速估算，动作固定。"""
+
+    if beat.kind == "dialogue":
+        return max(1.0, float(estimate_spoken_seconds(beat.text)))
+    return ACTION_BEAT_SECONDS
+
+
+def _utterance_starts(beats: list[_Beat], duration: int) -> dict[int, float]:
+    """先保留口播估算时长，再把余量分配给动作拍，不等比压缩可容纳的口播。
+
+    不可容纳的历史输入仍按比例分配并交由非阻断配时评测报告；不改已有 at。
+    """
+
+    if not beats or duration <= 0:
+        return {}
+    spoken_seconds = math.fsum(beat_seconds(beat) for beat in beats if beat.kind == "dialogue")
+    action_count = sum(beat.kind != "dialogue" for beat in beats)
+    speech_scale = min(1.0, duration / spoken_seconds) if spoken_seconds > 0 else 1.0
+    dialogue_positions = [index for index, beat in enumerate(beats) if beat.kind == "dialogue"]
+    if not dialogue_positions:
+        return {}
+    first_dialogue, last_dialogue = dialogue_positions[0], dialogue_positions[-1]
+    edge_count = first_dialogue + len(beats) - last_dialogue - 1
+    available_action = max(0.0, duration - spoken_seconds)
+    edge_seconds = min(ACTION_BEAT_SECONDS, available_action / edge_count) if edge_count else 0.0
+    interior_count = action_count - edge_count
+    interior_seconds = (
+        max(0.0, available_action - edge_seconds * edge_count) / interior_count if interior_count else 0.0
+    )
+    starts: dict[int, float] = {}
+    cursor = 0.0
+    for index, beat in enumerate(beats):
+        if beat.kind == "dialogue":
+            starts[index] = round(min(cursor, max(duration - 0.001, 0.0)), 3)
+            cursor += beat_seconds(beat) * speech_scale
+        else:
+            cursor += edge_seconds if index < first_dialogue or index > last_dialogue else interior_seconds
+    return starts
+
+
+def _build_utterances(beats: list[_Beat], duration: int) -> list[dict[str, Any]]:
+    """把台词节拍转成 ``{kind, speaker, text, at}``。
+
+    判别标准是「有没有具体说话角色」，不是「有没有画外标记」：
+
+    - 说话人本身是「旁白 / 解说 / 旁白男声」这类**无名叙述者** → ``voiceover``（无 speaker）；
+    - 「墨管家（画外音）」这种**有角色的画外音** → 仍是 ``dialogue``，说话人保留。画外只是
+      意味着这个人不出镜、声音从画外传来，属于 ADR 0040 明说的「角色画外解说」，不该丢
+      归属——丢掉之后模型拿到的是一条没有主人的旁白，只能随机安排。
+
+    ``at`` 是相对本分镜起点的秒数，由 :func:`_utterance_starts` 按源稿顺序估算；台词与
+    画外音都写，H3 等 ``anchor="shot"`` 的方言据此把发声内联回对应镜头。
+    """
+
+    starts = _utterance_starts(beats, duration)
     utterances: list[dict[str, Any]] = []
-    for beat in beats:
+    for index, beat in enumerate(beats):
         if beat.kind != "dialogue":
             continue
         speaker = beat.speaker
-        stage = (beat.stage or "").lower()
-        voiceover = (speaker is not None and any(hint in speaker for hint in _NARRATION_HINTS)) or any(
-            hint in stage for hint in _NARRATION_HINTS
-        )
-        if voiceover:
-            utterances.append({"kind": "voiceover", "speaker": None, "text": beat.text})
+        at = starts.get(index)
+        if speaker is not None and any(hint in speaker.lower() for hint in _NARRATION_HINTS):
+            entry: dict[str, Any] = {"kind": "voiceover", "speaker": None, "text": beat.text}
         else:
-            utterances.append({"kind": "dialogue", "speaker": speaker, "text": beat.text})
+            entry = {"kind": "dialogue", "speaker": speaker, "text": beat.text}
+            if beat.stage:
+                variant = re.match(r"\s*(另一人|一人|其中一人|第[一二三四五六七八九十]+人)(?:[，,、：:]|$)", beat.stage)
+                if variant:
+                    entry["speaker_variant"] = variant.group(1)
+            # 「墨管家（画外音）」这类有角色归属的画外发声仍是 dialogue（声音归墨管家），
+            # 但角色此刻不在画面里：标 off_screen，提示词才不会给他做口型。
+            if _is_off_screen_beat(beat):
+                entry["off_screen"] = True
+        if at is not None:
+            entry["at"] = at
+        utterances.append(entry)
     return utterances
+
+
+def beats_from_source_text(source_text: object) -> list[_Beat]:
+    """把分镜的 ``source_text``（逐字源稿行）还原成节拍，供补写发声锚点。
+
+    与 :func:`parse_short_drama_episode` 的行级口径一致：``△`` 开头是动作，其余能匹配
+    说话人格式的行是台词，剩下一律按动作处理。``source_text`` 不携带块结构，这里也不需要
+    它——锚点只依赖节拍的先后与各自时长。
+    """
+
+    beats: list[_Beat] = []
+    for raw in str(source_text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(_ACTION_PREFIX):
+            beats.append(_Beat(kind="action", text=line[1:].strip(), raw=raw))
+            continue
+        if not line.startswith(("[", "【")):
+            match = _DIALOGUE_RE.match(line)
+            if match:
+                beats.append(
+                    _Beat(
+                        kind="dialogue",
+                        text=match.group("text").strip().strip("\"'“”"),
+                        speaker=match.group("speaker").strip(),
+                        stage=(match.group("stage") or "").strip() or None,
+                        raw=raw,
+                    )
+                )
+                continue
+        beats.append(_Beat(kind="action", text=line, raw=raw))
+    return beats
+
+
+def _is_off_screen_beat(beat: _Beat) -> bool:
+    """台词拍是否标了画外发声（「画外音 / 画外 / OS / VO / 内心独白」等舞台提示）。"""
+
+    return bool(beat.stage and any(hint in beat.stage.lower() for hint in _NARRATION_HINTS))
+
+
+def fill_utterance_metadata(scene: dict[str, Any]) -> bool:
+    """给存量分镜补写 ``utterances[*].at`` 与 ``off_screen``；返回是否改写（幂等）。
+
+    只处理条目数能与 ``source_text`` 里的台词拍一一对应、且逐条正文一致的分镜：手改过台词
+    或对不上源稿的（手工编辑 / 旧 AI 规划数据）保持原样，不猜也不覆盖。锚点按
+    :func:`beats_from_source_text` 的顺序估算，与机械分镜落盘时同一套口径。
+
+    两条元数据独立补齐：``at`` 只在整组分镜完全没有锚点时写（部分有锚点说明已被人为
+    调整过，不覆盖）；``off_screen`` 只在字段缺失时按源稿舞台提示写，已有值保留。
+    """
+
+    utterances = scene.get("utterances")
+    if not isinstance(utterances, list) or not utterances:
+        return False
+    beats = beats_from_source_text(scene.get("source_text"))
+    voices = [(index, beat) for index, beat in enumerate(beats) if beat.kind == "dialogue"]
+    if len(voices) != len(utterances):
+        return False
+    # 逐条核对正文：手改过台词的分镜宁可不动，也不按位置猜一个错的锚点。
+    pairs = list(zip(voices, utterances, strict=True))
+    if any(
+        not isinstance(entry, dict) or str(entry.get("text") or "").strip() != beat.text.strip()
+        for (_index, beat), entry in pairs
+    ):
+        return False
+    missing_anchors = not any(entry.get("at") is not None or entry.get("shot") is not None for _voice, entry in pairs)
+    starts = _utterance_starts(beats, int(scene.get("duration_seconds") or 0)) if missing_anchors else {}
+    changed = False
+    for (index, beat), entry in pairs:
+        if "off_screen" not in entry and _is_off_screen_beat(beat):
+            entry["off_screen"] = True
+            changed = True
+        at = starts.get(index)
+        if at is not None:
+            entry["at"] = at
+            changed = True
+    return changed
 
 
 def _build_scene_description(beats: list[_Beat]) -> str:
@@ -486,7 +633,7 @@ def _build_scene(
         "scenes": locations,
         "props": prop_names,
         "image_prompt": image_prompt,
-        "utterances": _build_utterances(sub_beats),
+        "utterances": _build_utterances(sub_beats, duration),
         "source_text": source_text,
         "scene_description": scene_description,
         "generated_assets": {},

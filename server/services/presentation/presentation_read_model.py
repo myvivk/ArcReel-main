@@ -32,7 +32,7 @@ from lib.speech.narration_delivery import (
     build_narration_audio_basis,
 )
 from lib.speech.speech_artifact_provenance import RenditionVariant, SelectedMediaEvidence, media_content_digest
-from lib.speech.speech_composition import SpeechMode, admit_script_unit, speech_policy_for_project
+from lib.speech.speech_composition import admit_script_unit, speech_policy_for_project
 from lib.speech.speech_presentation import (
     MediaCurrency,
     MediaSelection,
@@ -220,7 +220,7 @@ class PresentationReadModelService:
         admission = admit_script_unit(kind, item, policy=speech_policy_for_project(project))
         if not admission.allowed or admission.mode is None:
             raise PresentationUnavailableError(f"unit speech is not presentable: {resource_id}")
-        if variant == USE_TTS and admission.mode is not SpeechMode.NARRATOR_VOICEOVER:
+        if variant == USE_TTS and not admission.preparation.has_narrator:
             raise PresentationUnavailableError("use_tts presentation requires narrator voiceover")
 
         settings = await self._resolve_settings(project_name, project_path, project)
@@ -362,7 +362,7 @@ class PresentationReadModelService:
             audio_version = await asyncio.to_thread(versions.get_current_version, "audio", resource_id)
             effective_variant = (
                 USE_TTS
-                if variant == USE_TTS and admission.mode is SpeechMode.NARRATOR_VOICEOVER and audio_version > 0
+                if variant == USE_TTS and admission.preparation.has_narrator and audio_version > 0
                 else POST_PRODUCTION
             )
             version_info = await asyncio.to_thread(versions.get_versions, resource_type, resource_id)

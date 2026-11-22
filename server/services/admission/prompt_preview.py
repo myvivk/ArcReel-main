@@ -21,10 +21,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from lib.artifacts.artifact_input_claims import (
-    resolve_usable_episode_script_input,
-    resolve_usable_storyboard_video_slots,
-)
+from lib.artifacts.artifact_input_claims import resolve_usable_episode_script_input
 from lib.artifacts.generation_input import (
     InputRefused,
     StoryboardImageInput,
@@ -39,15 +36,16 @@ from lib.generation.video_request_facts import (
     evaluate_video_request_facts,
 )
 from lib.project.project_manager import ProjectManager, get_project_manager
+from lib.project.project_schema import resolve_creation_mode
 from lib.prompts.model_specs import VideoPromptSpec, resolve_video_prompt_spec
-from lib.prompts.prompt_utils import VideoReferenceLabel
+from lib.prompts.prompt_utils import VideoReferenceLabel, custom_storyboard_image_prompt
+from lib.script.dialogue_timing import dialogue_timing_problem
 from lib.script.script_models import resolve_content_mode
 from lib.script.storyboard_sequence import (
     StoryboardImageBindingRequired,
-    apply_storyboard_frame_mode,
     find_storyboard_item,
     get_storyboard_items,
-    require_confirmed_storyboard_grid,
+    resolve_confirmed_storyboard_reference_slots,
     resolve_storyboard_video_asset_images,
     split_storyboard_video_asset_images,
     storyboard_motion_prompt_item_problem,
@@ -75,6 +73,8 @@ UNAVAILABLE_PENDING = "prompt_preview_pending"
 UNAVAILABLE_MISSING = "prompt_preview_missing"
 #: 提示词字段在场但形状不合规、渲染函数拒绝时的不可用原因。
 UNAVAILABLE_INVALID = "prompt_preview_invalid"
+#: 分镜已重切、现有宫格未绑定到本条（或绑定不完整）时的不可用原因：不是提示词格式问题。
+UNAVAILABLE_STORYBOARD_UNCONFIRMED = "prompt_preview_storyboard_unconfirmed"
 
 
 class ScriptItemNotFound(LookupError):
@@ -120,6 +120,10 @@ def _render(prompt: object, render: Any) -> RenderedPrompt:
         return RenderedPrompt(unavailable=reason, is_text_form=is_text_form)
     try:
         return RenderedPrompt(text=render(prompt), is_text_form=is_text_form)
+    except StoryboardImageBindingRequired:
+        # 分镜重切后旧宫格不会自动重新绑定；这不是提示词格式问题，单独给原因码，
+        # 让用户在生成前就知道要先重做参考素材。
+        return RenderedPrompt(unavailable=UNAVAILABLE_STORYBOARD_UNCONFIRMED, is_text_form=is_text_form)
     except (ValueError, TypeError, KeyError):
         return RenderedPrompt(unavailable=UNAVAILABLE_INVALID, is_text_form=is_text_form)
 
@@ -225,6 +229,7 @@ async def preview_item_prompts(
     item_id: str,
     *,
     video_backend: str | None = None,
+    character_voice_binding: str | None = None,
     draft: bool = False,
     projects: ProjectManager | None = None,
 ) -> ItemPromptPreview:
@@ -232,8 +237,11 @@ async def preview_item_prompts(
 
     ``video_backend`` 是生成弹窗里选中的候选模型（``provider/model``）。给了就按它解析视频
     lane 的提示词规范——模型决定用哪套方言，面板上看到的就是这次真正会发出去的文本；不给则
-    沿用项目当前配置。``draft`` 允许参考素材 K 帧尚未确认时渲染草稿（不含 K 帧声明），
-    供写作阶段核对目标模型方言。``projects`` 供工具运行时把已解析的 ProjectManager 注入进来。
+    沿用项目当前配置。``character_voice_binding`` 是弹窗里尚未保存的绑定方式：传了就在本次
+    预览里覆盖项目值，否则会按落盘值渲染，用户刚把绑定改成「参考音频」时预览却看不到
+    ``<Audio N>`` 声明。``draft`` 保留为 API 兼容位：视频输入为资产图 + 提示词 + 本镜已确认
+    K 帧，K 帧未确认时按绑定缺口报不可用。``projects`` 供工具运行时把已解析的
+    ProjectManager 注入进来。
     """
 
     def _load() -> tuple[dict[str, Any], Path, dict[str, Any], dict[str, Any], str]:
@@ -248,6 +256,9 @@ async def preview_item_prompts(
         return project, project_path, script, resolved[0], resolve_content_mode(script, project)
 
     project, project_path, script, item, content_mode = await asyncio.to_thread(_load)
+    if character_voice_binding is not None:
+        # 只覆盖本次预览：声音能力与音频槽位都按这个值求值，不写回项目。
+        project = {**project, "character_voice_binding": character_voice_binding}
     # 弹窗选了候选模型就先按它求值：方言规范与能力事实都按这次请求的模型走。
     candidate = await resolve_candidate_video_context(project_name, project, project_path, video_backend)
     # 声音绑定按项目当前的视频能力档解析（非 drama 或无声一律 None），与执行期同一判据。
@@ -259,6 +270,8 @@ async def preview_item_prompts(
     silent = isinstance(video_facts, VideoRequestFacts) and (
         not video_facts.requested_generate_audio or video_facts.voice_consistency == "none"
     )
+    # 预览与执行同一开关：成片有声才把旁白与角色音色声明写进提示词。
+    include_narration = isinstance(video_facts, VideoRequestFacts) and not silent
     voice_characters = (project.get("characters") or {}) if content_mode == "drama" and not silent else None
     candidate_spec = candidate.spec if candidate is not None else None
 
@@ -282,7 +295,8 @@ async def preview_item_prompts(
 
     image: RenderedPrompt | None = None
     generation_input: StoryboardImageInput | None = None
-    image_prompt = item.get("image_prompt")
+    # 分镜图侧用单帧画面提示词；视频侧仍用完整的多段 image_prompt。
+    image_prompt = custom_storyboard_image_prompt(project, item)
     is_text_form = isinstance(image_prompt, str)
     # 空提示词不可渲染；待生成提示词交给生成输入，与引用缺口一次报全。
     if image_prompt is not None and (reason := _unavailable_before_rendering(image_prompt)) is not None:
@@ -307,6 +321,9 @@ async def preview_item_prompts(
         if generation_input is not None and generation_input.references
         else (0, "")
     )
+
+    # 自定义创作也套目标模型规范：手写正文先投影成时间分段 action，预览与执行一致。
+    custom_mode = resolve_creation_mode(project) == "custom"
 
     def _render_both() -> ItemPromptPreview:
         # 规范只解析一次：渲染进 `_render` 的正文与 render_video 里用的 spec 必须是同一个，
@@ -336,71 +353,50 @@ async def preview_item_prompts(
         video_warnings: list[dict[str, Any]] = []
 
         def render_video(_prompt: object) -> str:
-            has_grid = True
-            try:
-                require_confirmed_storyboard_grid(item, item_id)
-            except StoryboardImageBindingRequired:
-                if not draft:
-                    raise
-                # 草稿只给写作阶段核对目标模型方言：没有 K 帧，不声明参考图编号，
-                # 也不把「这次真正发什么」说满；正式预览仍要求 confirmed 宫格。
-                has_grid = False
-            if problem := storyboard_motion_prompt_item_problem(project, item):
-                raise ValueError(f"动态分镜提示词不符合视频生成要求: {problem}")
+            if not custom_mode:
+                if problem := storyboard_motion_prompt_item_problem(project, item):
+                    raise ValueError(f"动态分镜提示词不符合视频生成要求: {problem}")
+                if problem := dialogue_timing_problem(project, item):
+                    video_warnings.append({"key": "prompt_preview_dialogue_timing", "params": {"reason": problem}})
             asset_links = storyboard_asset_links(project, item, project_name)
-            slots = None
             references: list[VideoReferenceLabel] = []
             audio_speakers: tuple[str, ...] = ()
-            if has_grid:
-                script_input = resolve_usable_episode_script_input(
+            slots = None
+            if isinstance(video_facts, VideoRequestFacts):
+                # 与执行期同一口径：本镜已确认 K 帧优先占名额，资产图只用剩余名额。
+                slots = resolve_confirmed_storyboard_reference_slots(
                     project_path=project_path,
-                    project=project,
-                    script=script,
-                    script_filename=script_file,
-                )
-                items, id_field, *_ = get_storyboard_items(script)
-                slots = resolve_usable_storyboard_video_slots(
-                    project_path=project_path,
-                    project=project,
-                    episode=script_input.episode,
-                    items=items,
-                    id_field=id_field,
                     resource_id=item_id,
+                    item=item,
                 )
-                # 生成固定走参考图模式：预览与实发同一份参考图序列（资产图在前、K 帧在后）。
-                slots = apply_storyboard_frame_mode(slots, "reference")
-                if isinstance(video_facts, VideoRequestFacts):
-                    assets = resolve_storyboard_video_asset_images(
-                        project_path=project_path, project=project, item=item
-                    )
-                    limit = video_facts.max_reference_images or 0
-                    selected_assets, dropped_assets = split_storyboard_video_asset_images(
-                        assets,
-                        max_reference_images=limit,
+                assets = resolve_storyboard_video_asset_images(project_path=project_path, project=project, item=item)
+                limit = video_facts.max_reference_images or 0
+                selected_assets, dropped_assets = split_storyboard_video_asset_images(
+                    assets,
+                    max_reference_images=limit,
+                    frame_count=len(slots.frames),
+                )
+                if (
+                    trim_warning := storyboard_video_asset_trim_warning(
+                        dropped_assets,
+                        limit=limit,
                         frame_count=len(slots.frames),
                     )
-                    if (
-                        trim_warning := storyboard_video_asset_trim_warning(
-                            dropped_assets,
-                            limit=limit,
-                            frame_count=len(slots.frames),
-                        )
-                    ) is not None:
-                        video_warnings.append(trim_warning)
-                    references.extend(VideoReferenceLabel(name, kind) for kind, name, _path in selected_assets)
+                ) is not None:
+                    video_warnings.append(trim_warning)
+                references.extend(VideoReferenceLabel(name, kind) for kind, name, _path in selected_assets)
                 references.extend(
                     VideoReferenceLabel(f"K{frame.keyframe_index}", "keyframe")
                     for _role, frame in slots.frames
                     if frame.keyframe_index is not None
                 )
-                if isinstance(video_facts, VideoRequestFacts):
-                    audio_speakers = resolve_storyboard_audio_inputs(
-                        project=project,
-                        project_path=project_path,
-                        item=item,
-                        slots=slots,
-                        voice=VoiceRenderSettings.from_request_facts(video_facts),
-                    ).speakers
+                audio_speakers = resolve_storyboard_audio_inputs(
+                    project=project,
+                    project_path=project_path,
+                    item=item,
+                    slots=slots,
+                    voice=VoiceRenderSettings.from_request_facts(video_facts),
+                ).speakers
             return storyboard_video_prompt(
                 item,
                 content_mode=content_mode,
@@ -411,12 +407,17 @@ async def preview_item_prompts(
                 spec=prompt_spec,
                 references=references or None,
                 language=(project.get("source_language") if isinstance(project.get("source_language"), str) else None),
+                include_narration=include_narration,
+                custom_style=(project.get("style") if custom_mode and isinstance(project.get("style"), str) else None),
+                custom_mode=custom_mode,
             )
 
-        # 缺正文（待生成 / 空）交给 `_render` 按 pending/missing 分类；其余按目标模型投影。
+        # 缺正文（待生成 / 空）交给 `_render` 按 pending/missing 分类；自定义创作保留手写
+        # 正文，由 render 出口投影成时间分段 action；其余路线按目标模型投影提示词。
         resolved_video_prompt: object = item.get("image_prompt")
-        with contextlib.suppress(ValueError):
-            resolved_video_prompt = resolve_storyboard_video_prompt(item, prompt_spec)
+        if not custom_mode:
+            with contextlib.suppress(ValueError):
+                resolved_video_prompt = resolve_storyboard_video_prompt(item, prompt_spec)
         video = _render(resolved_video_prompt, render_video)
         if video.text is not None and video_warnings:
             video = replace(video, warnings=tuple(video_warnings))
@@ -434,6 +435,7 @@ __all__ = [
     "UNAVAILABLE_INVALID",
     "UNAVAILABLE_MISSING",
     "UNAVAILABLE_PENDING",
+    "UNAVAILABLE_STORYBOARD_UNCONFIRMED",
     "ItemPromptPreview",
     "RenderedPrompt",
     "ScriptItemNotFound",

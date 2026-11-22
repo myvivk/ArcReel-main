@@ -17,6 +17,9 @@ slots:
   panel_aspect_ratio: 单个画格的比例，由整图比例与行列数算出
   scene_opening: 分镜提示词 scene 的导语段，跨镜头的环境 / 光线 / 氛围基线；无导语为空
   scene: 完整分镜提示词；提供时优先据此直接提取关键瞬间
+  model_facts: 目标视频模型的参考图口径（K 帧是否为首尾帧、资产图与 K 帧共享的名额）；未配置模型为空
+  reference_skill: 项目内参考素材写作 skill 的出图规则；提供时优先于模板默认取景说明
+  anchors: 按时间段解析出的取景锚点（number、shot_size、text）；没有时间段为空
   cells: 逐格内容（number、shot_size、text）
   style: 项目画风
   style_description: 项目风格描述
@@ -35,6 +38,10 @@ Reference_Images: {{ reference_images }}
 - 画格之间无边框、无间隙、无留白，紧密排列
 - 不得合并画格、不得遗漏画格、不得错位排列
 
+{% if reference_skill %}
+【参考素材写作规则】
+{{ reference_skill }}
+{% else %}
 【帧链节奏】
 - 第 1 格是这个分镜的**开始画面**，最后一格是**结束画面**
 - 中间各格是过程关键帧：前一格的结束 = 后一格的开始
@@ -46,17 +53,29 @@ Reference_Images: {{ reference_images }}
 - 所有画格来自同一个分镜；同一时空内保持同一套角色外观、服装、道具、场景、光线方向与时段，跨格一致；明确的剪接点除外
 {% if scene_opening %}- 画面基调：{{ scene_opening }}
 {% endif %}
+{% endif %}
+{% if model_facts %}
+【目标视频模型】
+{{ model_facts }}
+{% endif %}
 {% if scene %}
 【分镜提示词】
 {{ scene }}
 
+{% if anchors %}
+【逐格取景锚点】
+{{ partial("storyboard/shot_grid/lists/anchors") }}
+{% endif %}
+{% if not reference_skill %}
 【关键帧提取规则】
 - 从上面的完整分镜提示词直接选取 {{ cell_count }} 个不同的关键瞬间，按时间顺序填满宫格；正文中的镜头数量不等于画格数量
+- 有逐格取景锚点时，每一格优先画对应锚点描述的瞬间，不要用别的瞬间替换
 - 首格取开始画面，末格取动作完成后的结束画面；中间格优先覆盖标注的关键帧与重要动作转折
 - 镜头少于画格时，从已有动作过程中选取不同瞬间，保持原有事件、位置、姿态与视线的承接；不得复制末镜填格，不得新增事件
 - 镜头多于画格时，保留首尾与重要转折，不把多个瞬间叠画在一格
 - 每格只画一个冻结瞬间；时间、机位与运镜用于理解叙事和取景，声音用于理解情绪，不画时间轴、运动轨迹、声效文字或字幕
 - 同一对象的先后状态应选择其中一个明确状态；如分配多格，分别表现不同状态，不在单格中叠加
+{% endif %}
 {% else %}
 【各格内容】
 {{ partial("storyboard/shot_grid/lists/cells") }}

@@ -58,6 +58,7 @@ from server.remote_mcp import mount_remote_mcp, remote_mcp_host
 from server.routers import (
     agent_config,
     agent_memory,
+    agent_skills,
     api_keys,
     asset_sheets,
     assets,
@@ -81,11 +82,13 @@ from server.routers import (
     project_migration,
     projects,
     prompt_authoring,
+    prompt_authoring_skill,
     prompt_templates,
     props,
     providers,
     review,
     scenes,
+    script_rewrite_skill,
     short_drama,
     shot_grids,
     shot_uploads,
@@ -619,6 +622,12 @@ async def request_logging_middleware(
 app.include_router(projects.router, prefix="/api/v1", dependencies=[Depends(get_current_user)], tags=["项目管理"])
 app.include_router(story_planning.router, prefix="/api/v1", dependencies=[Depends(get_current_user)], tags=["故事规划"])
 app.include_router(source_import.router, prefix="/api/v1", dependencies=[Depends(get_current_user)], tags=["导入原文"])
+app.include_router(
+    script_rewrite_skill.router,
+    prefix="/api/v1",
+    dependencies=[Depends(get_current_user), Depends(require_project_migration_ok)],
+    tags=["原文改剧本 Skill"],
+)
 app.include_router(characters.router, prefix="/api/v1", dependencies=[Depends(get_current_user)], tags=["角色管理"])
 app.include_router(scenes.router, prefix="/api/v1", dependencies=[Depends(get_current_user)], tags=["场景管理"])
 app.include_router(props.router, prefix="/api/v1", dependencies=[Depends(get_current_user)], tags=["道具管理"])
@@ -660,6 +669,18 @@ app.include_router(
     prefix="/api/v1",
     dependencies=[Depends(get_current_user), Depends(require_project_migration_ok)],
     tags=["提示词编写"],
+)
+app.include_router(
+    prompt_authoring_skill.router,
+    prefix="/api/v1",
+    dependencies=[Depends(get_current_user), Depends(require_project_migration_ok)],
+    tags=["分镜提示词编写 Skill"],
+)
+app.include_router(
+    agent_skills.router,
+    prefix="/api/v1",
+    dependencies=[Depends(get_current_user), Depends(require_project_migration_ok)],
+    tags=["参考素材 Skill"],
 )
 app.include_router(
     review.router,

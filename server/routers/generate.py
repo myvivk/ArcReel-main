@@ -20,8 +20,9 @@ from lib.artifacts.artifact_activation import (
     artifact_is_usable,
     resolve_artifact_episode,
 )
-from lib.artifacts.artifact_input_claims import resolve_usable_storyboard_video_slots
 from lib.artifacts.artifact_manifest import ArtifactKey
+from lib.artifacts.version_manager import VersionManager
+from lib.artifacts.video_artifact_facts import current_video_carries_narration
 from lib.config.resolver import ConfigResolver, video_bucket_for_request
 from lib.generation.generation_queue import get_generation_queue
 from lib.generation.generation_queue_client import TaskSpec
@@ -32,22 +33,23 @@ from lib.project.asset_derivatives import DERIVATIVE_TASK_TYPE, DerivativeSheetS
 from lib.project.asset_types import ASSET_SPECS, resolve_asset_key, validate_asset_name
 from lib.project.project_change_hints import build_change_label, emit_project_change_batch, project_change_source
 from lib.project.project_manager import get_project_manager
+from lib.project.project_schema import resolve_creation_mode
+from lib.prompts.prompt_utils import custom_storyboard_image_prompt
 from lib.script.factory_episode import require_factory_script
 from lib.script.script_editor import resolve_items
 from lib.script.script_models import get_generated_assets
 from lib.script.script_skeleton import resolve_script_kind
 from lib.script.storyboard_sequence import (
-    EndFrameImageUnavailable,
     StoryboardImageUnavailable,
     find_storyboard_item,
     get_storyboard_items,
-    require_confirmed_storyboard_grid,
+    resolve_confirmed_storyboard_reference_slots,
     storyboard_motion_prompt,
     storyboard_motion_prompt_item_problem,
 )
 from lib.speech.narration_config import NarrationConfigError, require_project_tts_generation
 from lib.speech.narration_delivery import canonical_narration_text
-from lib.speech.speech_composition import SpeechMode, admit_script_unit, speech_policy_for_project
+from lib.speech.speech_composition import admit_script_unit, speech_policy_for_project
 from server.auth import CurrentUser
 from server.i18n import Translator
 from server.routers._validators import require_audio_switch_supported, require_video_bucket_capability
@@ -144,7 +146,9 @@ async def generate_storyboard(
         if resolved is None:
             raise NotFoundError("segment_not_found", id=segment_id)
         # 正式脚本的提示词才是生成依据：条目提示词待生成时拒绝，请求体里的 prompt 不能代替它。
-        if resolved[0].get("image_prompt") is None:
+        # 自定义创作优先用「画面提示词」，为空时从视频提示词第一段派生，避免把整段时间线
+        # 交给图像模型画成多格联系表。
+        if not custom_storyboard_image_prompt(project, resolved[0]):
             raise ConflictError("script_prompt_pending", segment_id=segment_id)
         require_admitted_storyboard_references(project, [resolved[0]])
 
@@ -225,27 +229,24 @@ async def generate_video(
         )
         if not admission.allowed:
             raise HTTPException(status_code=409, detail=admission.to_dict())
-        if problem := storyboard_motion_prompt_item_problem(project, resolved[0]):
-            raise ConflictError("script_prompt_pending", segment_id=segment_id).with_diagnostic(problem)
-        # 字段值来自磁盘剧本 JSON，不可信任；路径校验和 schema 激活后的显式绑定要求
-        # 与 worker / 当前基线重建共用同一解析器。
+        # 视频输入固定为资产图 + 唯一动态分镜提示词 + 已确认 K 帧：单条入口先把宫格缺口
+        # 挡在入队之前，用户在生成按钮旁看到的是可操作的下一步，而不是任务失败。
         try:
-            require_confirmed_storyboard_grid(resolved[0], segment_id)
-            resolve_usable_storyboard_video_slots(
+            resolve_confirmed_storyboard_reference_slots(
                 project_path=project_path,
-                project=project,
-                episode=artifact_episode,
                 resource_id=segment_id,
-                items=items,
-                id_field=id_field,
+                item=resolved[0],
             )
-        except EndFrameImageUnavailable:
-            raise BadRequestError("invalid_end_frame_image_path", segment_id=segment_id) from None
         except StoryboardImageUnavailable:
             raise BadRequestError("generate_storyboard_first", segment_id=segment_id) from None
+        custom_mode = resolve_creation_mode(project) == "custom"
+        try:
+            prompt = storyboard_motion_prompt(resolved[0])
         except ValueError:
-            raise BadRequestError("invalid_storyboard_image_path", segment_id=segment_id) from None
-        return project, storyboard_motion_prompt(resolved[0])
+            raise ConflictError("script_prompt_pending", segment_id=segment_id) from None
+        if not custom_mode and (problem := storyboard_motion_prompt_item_problem(project, resolved[0])):
+            raise ConflictError("script_prompt_invalid", segment_id=segment_id, reason=problem)
+        return project, prompt
 
     project, prompt = await asyncio.to_thread(_sync)
 
@@ -374,7 +375,8 @@ async def generate_tts(
             if not narration_text:
                 raise BadRequestError("tts_narration_text_missing", segment_id=segment_id)
             raise HTTPException(status_code=409, detail=admission.to_dict())
-        if admission.mode is not SpeechMode.NARRATOR_VOICEOVER or not narration_text:
+        # 判据是「有没有旁白文本」：同一单元可以既有台词又有画外音，TTS 只合成画外音那部分。
+        if not narration_text:
             raise BadRequestError("tts_not_applicable", segment_id=segment_id)
         return _project, item
 
@@ -414,15 +416,20 @@ async def generate_tts_batch(
         items, id_field, kind = resolve_items(script)
         episode = _resolve_request_artifact_episode(_project, script, req.script_file)
         require_factory_script(pm_local.get_project_path(project_name), _project, script, episode)
-        currency = active_artifact_currency_resolver(pm_local.get_project_path(project_name), _project)
+        project_dir = pm_local.get_project_path(project_name)
+        currency = active_artifact_currency_resolver(project_dir, _project)
+        versions = VersionManager(project_dir)
+        video_resource_type = "reference_videos" if kind == "video_units" else "videos"
         missing: list[str] = []
         for item in items:
             admission = admit_script_unit(kind, item)
-            if not admission.allowed or admission.mode is not SpeechMode.NARRATOR_VOICEOVER:
-                continue
-            if not canonical_narration_text(admission.preparation):
+            # 有旁白文本即可合成，不要求整段只有旁白：台词由视频模型负责。
+            if not admission.allowed or not canonical_narration_text(admission.preparation):
                 continue
             seg_id = item.get(id_field)
+            # 视频本身已经念出旁白：不缺口播，补齐只会再叠一条旁白音轨。
+            if seg_id and current_video_carries_narration(versions, video_resource_type, str(seg_id)):
+                continue
             if seg_id and not artifact_is_usable(
                 currency,
                 ArtifactKey.episode_audio(episode, str(seg_id)),
@@ -490,7 +497,7 @@ async def get_audio_backend_voices(project_name: str, _t: Translator):
     try:
         await _require_audio_provider_configured(project)
     except BadRequestError:
-        return {"configured": False, "provider_id": None, "model": None, "voices": []}
+        return {"configured": False, "provider_id": None, "model": None, "voices": [], "voice_mode": "preset"}
 
     ctx = await resolve_generation_context(
         project_name,
@@ -507,6 +514,9 @@ async def get_audio_backend_voices(project_name: str, _t: Translator):
         "provider_id": audio.provider_model.provider_id,
         "model": audio.backend_model,
         "voices": [{"id": v.id, "label": _t(v.label)} for v in audio.voices],
+        # 音色描述型后端（如 RunningHub TTS workflow）的下拉没有意义，前端改为自由文本，
+        # 并以角色自己的声音风格作默认值。
+        "voice_mode": audio.voice_mode.value,
     }
 
 

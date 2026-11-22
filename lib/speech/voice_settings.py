@@ -90,3 +90,13 @@ class VoiceRenderSettings:
         里台词文本照常下发，供应商可用作口型参考。
         """
         return self.voice_consistency == "none" or not self.requested_generate_audio
+
+    @property
+    def carries_narration(self) -> bool:
+        """旁白是否交给视频模型念。
+
+        只有目标模型确实会产出人声的音轨时才把旁白写进提示词——无声成片把旁白写进去，
+        模型要么忽略，要么把它演成画面人物的台词。模型有声时旁白由原生音轨交付，该单元
+        不再需要独立的 TTS 旁白配音或后期配音。
+        """
+        return not self.is_silent

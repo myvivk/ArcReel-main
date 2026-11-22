@@ -31,6 +31,7 @@ RULES_SCHEMA_PATH = Path(__file__).parent / "inference_rules.schema.json"
 RULES_PATHS: Mapping[str, Path] = {
     "image": Path(__file__).parent / "inference_rules.image.json",
     "video": Path(__file__).parent / "inference_rules.video.json",
+    "audio": Path(__file__).parent / "inference_rules.audio.json",
 }
 
 
@@ -187,6 +188,7 @@ class InferenceRules:
     media_type: str
     semantic_keys: Mapping[str, SemanticKeyRules]
     image_loaders: tuple[NodeInput, ...]
+    audio_loaders: tuple[NodeInput, ...]
     consumer_ports: Mapping[str, tuple[ConsumerPort, ...]]
     sampler_ports: Mapping[str, str]
     conditioning_slots: Mapping[int, str]
@@ -232,6 +234,13 @@ class InferenceRules:
     def loader_input(self, class_type: str) -> str | None:
         """这个节点是读图节点吗；是则回它承载文件名的入口。"""
         for loader in self.image_loaders:
+            if loader.class_type == class_type:
+                return loader.input
+        return None
+
+    def audio_loader_input(self, class_type: str) -> str | None:
+        """这个节点是读音频节点吗；是则回它承载音频引用的入口。"""
+        for loader in self.audio_loaders:
             if loader.class_type == class_type:
                 return loader.input
         return None
@@ -345,6 +354,7 @@ def _rules_from(document: Mapping[str, Any]) -> InferenceRules:
             for key, rules in _mapping(document.get("semantic_keys")).items()
         },
         image_loaders=_node_inputs(document.get("image_loaders")),
+        audio_loaders=_node_inputs(document.get("audio_loaders")),
         consumer_ports={
             key: tuple(ConsumerPort(_input_name(port), frozenset(_strings(port.get("class_types")))) for port in ports)
             for key, ports in _mapping(document.get("consumer_ports")).items()

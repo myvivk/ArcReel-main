@@ -384,7 +384,7 @@ def materialize_speech_presentation(
         raise ValueError("presentation requires an admitted speech preparation")
     if variant not in {POST_PRODUCTION, USE_TTS}:
         raise ValueError(f"unsupported rendition variant: {variant!r}")
-    if variant == USE_TTS and preparation.mode is not SpeechMode.NARRATOR_VOICEOVER:
+    if variant == USE_TTS and not preparation.has_narrator:
         raise ValueError("use_tts presentation requires narrator voiceover")
     if variant == USE_TTS and narration_audio is None:
         raise ValueError("use_tts presentation requires narration audio")

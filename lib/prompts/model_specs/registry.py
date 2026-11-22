@@ -55,10 +55,28 @@ MINIMAX_H3_LOCAL = VideoPromptSpec(
         style="pictures",
     ),
     writing_guide=(
-        "按 MiniMax H3 本地权重的口径写：正文分 [Shot N] 段，切换写 At 00:03.000, cut to；"
-        "参考图一律用 <Picture N> 指认（编号＝实际连线顺序），不要写「图N」；"
-        "台词写在原句位置并用 <d>[Chinese] 原文</d> 包住，说话人带 (S1)(S2) 稳定编号；"
-        "不需要配乐写 non_diegetic_music: N/A；不写 Avoid 行。"
+        "按 MiniMax H3 官方 h3-prompt-writing skill 的 Ref2VA 口径写：正文分 [Shot N] 段，"
+        "首段写 At 00:00.000 起锚；连续节拍共用一个 Shot，仅显式剪辑才增加 Shot 和 cut to；"
+        "逐句保留 utterances.at，角色、场景、道具是可复用内容，"
+        "正文与 subject_definitions 一律用 <Subject N> 指认，只有关键帧才写 <Picture N>；"
+        "台词写在原句位置并用 <d>[Chinese] 原文</d> 包住，说话人按官方口径用 (S1)(S2) 稳定编号"
+        "（同一角色跨镜头复用，不逐句重编）；角色参考音频声明为 "
+        '"<Audio N> is the voice-timbre reference for <Subject X> (S1)."，'
+        '并在 retention_analysis 里写 "<Audio N>: reference - ..."；画外音写 '
+        '"says in an off-screen voiceover" 并说明画面对应人物闭口；'
+        "六段顺序为 subject_definitions / summary / retention_analysis / detailed_description / "
+        "overall_soundscape / non_diegetic_music；不需要配乐写 non_diegetic_music: N/A；不写 Avoid 行。"
+    ),
+    authoring_guide=(
+        "按 MiniMax H3 官方 skill 的 Ref2VA 口径写 image_prompt.scene：正文用项目语言（中文项目写中文）；"
+        "每个连续时间段单独一行（0-3秒：…）。台词仍由 utterances 注入，正文不要写台词原句；"
+        "每段正文后另起一行用「声音：…」写该段环境声与动作声（系统汇总成 overall_soundscape）；"
+        "画外音只写声源所在空间边界（门/窗/墙/走廊），不把画外说话人放进画面；"
+        "过肩/双人镜头写清谁正对镜头、谁以背影入镜；"
+        "角色、场景、道具首次可见时写 @登记名（系统会替换成 <Subject N>）；"
+        "正文不要写台词、<d>、(S1)、subject_definitions / summary / retention_analysis / "
+        "detailed_description / overall_soundscape / non_diegetic_music 段名，"
+        "也不要写 <Subject N>、<Picture N>、[Shot N]、At/cut。"
     ),
     silent_clause=(
         "No dialogue in this video: no character speaks, and every character keeps their lips "
@@ -112,10 +130,7 @@ KLING = VideoPromptSpec(
     negative=NegativeSpec(mode="sentence"),
     dialogue=DialogueSpec(mode="quote"),
     reference=ReferenceSpec(frame_plus_reference="unknown", numbering="inline", declare="line"),
-    writing_guide=(
-        "运镜写成自然语句，一次一种；负向信息优先写在正文的约束句里，"
-        "不要堆多个同时运动指令。"
-    ),
+    writing_guide=("运镜写成自然语句，一次一种；负向信息优先写在正文的约束句里，不要堆多个同时运动指令。"),
 )
 
 GEMINI_VEO = VideoPromptSpec(

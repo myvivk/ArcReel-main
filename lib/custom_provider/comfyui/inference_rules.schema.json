@@ -9,7 +9,7 @@
   "properties": {
     "media_type": {
       "description": "这份规则表服务的媒体类型，与端点定义的 media_type 同值。",
-      "enum": ["image", "video"]
+      "enum": ["image", "video", "audio"]
     },
     "semantic_keys": {
       "description": "语义键 → 认出它的字段级线索。键集是该媒体类型的语义键白名单的子集。",
@@ -21,8 +21,13 @@
       "type": "array",
       "items": { "$ref": "#/$defs/nodeInput" }
     },
+    "audio_loaders": {
+      "description": "承载音频引用的读音频节点：参考音频语义可写的落点只有这里。",
+      "type": "array",
+      "items": { "$ref": "#/$defs/nodeInput" }
+    },
     "consumer_ports": {
-      "description": "图像类语义键 → 读图节点的输出接到哪些下游入口才算这一项。`image` 这个名字按承载节点区分语义，故条目可带 class_types 限定。",
+      "description": "图像 / 音频类语义键 → 读图或读音频节点的输出接到哪些下游入口才算这一项。`image` 这个名字按承载节点区分语义，故条目可带 class_types 限定。",
       "type": "object",
       "additionalProperties": {
         "type": "array",

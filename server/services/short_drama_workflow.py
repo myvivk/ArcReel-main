@@ -27,6 +27,7 @@ from lib.script.short_drama_import import (
     assets_missing_description,
     beat_catalog,
     build_mechanical_scenes,
+    fill_utterance_metadata,
     parse_short_drama_episode,
     unregistered_handled_props,
 )
@@ -221,6 +222,8 @@ def _preserve_unchanged_scenes(
         if old is not None and scene_id not in reset_ids:
             merged = copy.deepcopy(old)
             merged["scene_id"] = scene_id
+            # 旧剧本的 utterances 可能还没有时序锚点：沿用条目时补写，行为与新切出的分镜一致。
+            fill_utterance_metadata(merged)
             scenes.append(merged)
         else:
             scenes.append(scene)

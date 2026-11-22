@@ -176,10 +176,10 @@ export interface EpisodeMeta {
 export type CharacterVoiceBinding = "prompt" | "reference_audio";
 
 /**
- * 创作模式：只决定剧本从哪里来（AI 原创 / 用户导入原文），不参与内容类型与生成路线。
- * 创建后不可变；存量项目缺字段时按 `ai_original` 读。
+ * 创作模式：只决定剧本从哪里来（AI 原创 / 用户导入原文 / 用户手写自定义创作），
+ * 不参与内容类型与生成路线。创建后不可变；存量项目缺字段时按 `ai_original` 读。
  */
-export type CreationMode = "ai_original" | "source_import";
+export type CreationMode = "ai_original" | "source_import" | "custom";
 
 /** 未声明时的取值：提示词软约束。参考音频是可选增强，须由用户显式选择才生效。 */
 export const DEFAULT_CHARACTER_VOICE_BINDING: CharacterVoiceBinding = "prompt";

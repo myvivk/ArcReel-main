@@ -45,7 +45,7 @@ _CAMERA_MOTION_PATTERNS: tuple[tuple[str, str], ...] = (
 _LEADING_SPAN = re.compile(r"^\s*(?:\[[^\]]+\]\s*)*(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)\s*秒\s*[：:]\s*")
 
 #: 镜头正文里的声音子句：``；声音：…`` / 行首 ``声音：…`` / H3 的 ``环境声：…``。
-_SOUND_SPLIT = re.compile(r"(?:^|[；;\n])\s*(?:声音|环境声)\s*[：:]\s*")
+_SOUND_SPLIT = re.compile(r"(?:^|[。.!！?？；;\n])\s*(?:声音|环境声)\s*[：:]\s*")
 
 
 def _camera_motion(text: str) -> str | None:
@@ -137,14 +137,18 @@ def project_storyboard_prompt(
     bodies = [_split_leading_span(shot.text) for shot in parsed.shots]
     camera_sources = [shot.text for shot in parsed.shots]
     parts = [_split_sound(body) for _span, body in bodies]
-    # fea_1026 写法用「画面：」标记画面层；投影成 action 时去掉标记本身，只留正文。
+    # fea_1026 写法用「画面：」/「视觉：」/「动作：」标记制作层；投影成 action 时去掉标记本身，
+    # 只留正文——静态锚点与动作在这里合并成该镜的完整描述。
     visuals = [
-        re.sub(r"^\s*(?:\[[^\]]+\]\s*)+", "", visual.replace("画面：", "").replace("画面:", "")).strip()
+        re.sub(r"^\s*(?:\[[^\]]+\]\s*)+", "", re.sub(r"(?:画面|视觉|动作)\s*[：:]", "", visual)).strip()
         for visual, _sound in parts
     ]
     if not visuals or not all(visuals):
         return scene
-    authored = [span for span, _body in bodies]
+    # 分段切镜时时间码不在 text 里，由 ShotFrame.span 单独保留；旧形态仍回落到正文前缀。
+    authored = [
+        shot.span if shot.span is not None else span for shot, (span, _body) in zip(parsed.shots, bodies, strict=True)
+    ]
     # 作者已经写了逐镜时间码时以手写为准：改写时长不应把「6-9 秒」重排到别的时刻。
     if all(span is not None for span in authored):
         spans: list[tuple[float, float]] = [(span[0], span[1]) for span in authored if span is not None]
@@ -156,8 +160,20 @@ def project_storyboard_prompt(
     )
     # 各镜的「声音：」子句按镜头序拼成声景段；H3 等方言把它渲染成 overall_soundscape。
     ambiance = "；".join(sound.strip().rstrip("。；;，,") for _visual, sound in parts if sound.strip())
+    declared_mode = re.search(r"(?m)^\s*镜头模式\s*[：:]\s*(连续镜头|剪辑序列)\s*$", scene)
+    continuous = (
+        declared_mode.group(1) == "连续镜头"
+        if declared_mode is not None
+        else not re.search(
+            r"【镜头|\[Shot\s|硬切|切到|跳切|黑场|光转|闪回|\b(?:cut\s+to|flashback|fade\s+to)\b",
+            scene,
+            re.IGNORECASE,
+        )
+    )
     return {
         "action": action,
+        "keyframe_priority_indices": [index for index, shot in enumerate(parsed.shots) if shot.keyframe],
+        "continuous_shot": continuous,
         "camera_motion": "",
         "shot_cameras": [_camera_motion(source) for source in camera_sources],
         "ambiance_audio": f"{ambiance}。" if ambiance else "",

@@ -23,7 +23,10 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-from arcreel_market_core.comfyui.bindings import BINDING_KEYS_BY_MEDIA_TYPE, REQUIRED_BINDING_KEYS
+from arcreel_market_core.comfyui.bindings import (
+    BINDING_KEYS_BY_MEDIA_TYPE,
+    REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE,
+)
 from arcreel_market_core.comfyui.graph import (
     Consumer,
     ancestors,
@@ -50,8 +53,9 @@ TITLE_MARKER_PREFIX = "arcreel:"
 #: 只读的语义键：ArcReel 从 workflow 读出它的字面值，不写回。
 READ_ONLY_BINDING_KEYS = frozenset({"fps"})
 
-#: 候选即有序格子、并列不算歧义的语义键。
-LIST_BINDING_KEYS = frozenset({"reference_images"})
+#: 候选即多格槽位、并列不算歧义的语义键。参考图按列表次序对应格子；参考音频的槽位序号由
+#: workflow 的 ``ref_audios.ref_audio_N`` 连线决定，列表只表示「哪几个节点算参考音频」。
+LIST_BINDING_KEYS = frozenset({"reference_images", "reference_audios"})
 
 #: 条目上记着 ``consumer``（这张图接到了谁的哪个入口）的语义键。
 CONSUMER_BINDING_KEYS = frozenset({"reference_images"})
@@ -59,6 +63,9 @@ CONSUMER_BINDING_KEYS = frozenset({"reference_images"})
 #: 值本身是一张图的语义键：它们的落点只能是读图节点承载文件名的那个字段。与
 #: :data:`.bindings.IMAGE_BINDING_KEYS`（图像端点允许的语义键）不是一回事。
 IMAGE_VALUED_KEYS = frozenset({"start_image", "end_image", "reference_images"})
+
+#: 值本身是一段音频的语义键：落点只能是读音频节点承载引用的那个字段。
+AUDIO_VALUED_KEYS = frozenset({"reference_audios"})
 
 _NUMERIC_PREFIX = re.compile(r"^(\d+)")
 
@@ -254,7 +261,8 @@ class BindingInference:
         ]
         if len(landings) != len(set(landings)):
             return False
-        return all(self.keys.get(key, _MISSING).selected_targets for key in REQUIRED_BINDING_KEYS)
+        required = REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE[self.media_type]
+        return all(self.keys.get(key, _MISSING).selected_targets for key in required)
 
     def to_payload(self, translate: Callable[..., str] | None = None) -> dict[str, Any]:
         return {
@@ -565,6 +573,11 @@ class _Engine:
             # 读图节点还带着 upload 一类的界面字段，图像类语义的落点只有承载文件名的那一个。
             yield self._target(key, node_id, loader, node_id, consumer=self._marked_consumer(key, node_id))
             return
+        audio_loader = self.rules.audio_loader_input(class_type_of(node)) if key in AUDIO_VALUED_KEYS else None
+        if audio_loader is not None:
+            # 读音频节点同理：只有承载音频引用的那个字段写得进去。
+            yield self._target(key, node_id, audio_loader, node_id)
+            return
         rules = self.rules.semantic_keys.get(key)
         literal = [name for name, raw in node_inputs(node).items() if not is_link(raw)]
         named = [name for name in literal if rules is not None and rules.accepts(name, class_type_of(node))]
@@ -673,6 +686,9 @@ class _Engine:
         if key in IMAGE_VALUED_KEYS:
             self._image_candidates(key, builder, notes)
             return
+        if key in AUDIO_VALUED_KEYS:
+            self._audio_candidates(key, builder)
+            return
         rules = self.rules.semantic_keys.get(key)
         if rules is None:
             return
@@ -722,6 +738,31 @@ class _Engine:
                         {"node": consumer.node, "class_type": consumer.class_type, "input": consumer.input},
                     )
                 )
+
+    def _audio_candidates(self, key: str, builder: _Collector) -> None:
+        """读音频节点承载引用的那个字段，是参考音频唯一写得动的落点。
+
+        一个 ``LoadAudio`` 是不是参考音频，取决于它的输出流向了谁的哪个入口：接在
+        ``ref_audios.ref_audio_N`` 上才算，接在驱动音频、BGM 一类入口上的不算。
+        """
+        ports = self.rules.consumer_ports.get(key, ())
+        if not ports:
+            return
+        for node_id, node in _nodes(self.workflow):
+            source = self.rules.audio_loader_input(class_type_of(node))
+            if source is None or is_link(node_inputs(node).get(source)):
+                continue
+            consumer = self._matching_consumer(node_id, ports)
+            if consumer is None:
+                continue
+            builder.add(
+                self._target(key, node_id, source, node_id),
+                SignalHit(
+                    BindingSignal.LINK_TRACE,
+                    _weight(BindingSignal.LINK_TRACE),
+                    {"consumer": consumer.node, "input": consumer.input},
+                ),
+            )
 
     def _downstream(self, node_id: str) -> Iterator[Consumer]:
         """顺着图往下游走，逐个交出接在这条图流上的入口，由近及远。

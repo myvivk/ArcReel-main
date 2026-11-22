@@ -202,7 +202,7 @@ def _clip_view(clip: EditClip, sources: EpisodeSources, start_us: int) -> tuple[
         status = "ready" if media.video_version is not None else "video_missing"
         duration_us = clip_source_duration_us(clip, media, unit.scripted_duration_us) + clip.hold_us
         narration = None
-        if clip.carries_narration and unit.speech_mode is SpeechMode.NARRATOR_VOICEOVER:
+        if clip.carries_narration and unit.has_narrator and not media.video_carries_narration:
             end_us = start_us + media.narration_duration_us if media.narration_duration_us is not None else None
             narration = NarrationView(
                 start=microseconds_to_seconds(start_us),
@@ -331,7 +331,10 @@ def _narration_issues(placed: list[_Placed], sources: EpisodeSources, total_us: 
         media = sources.media.get(clip.unit_id)
         if not clip.carries_narration or unit is None or media is None:
             continue
-        if unit.speech_mode is not SpeechMode.NARRATOR_VOICEOVER:
+        if not unit.has_narrator:
+            continue
+        # 视频原生音轨已经念出旁白：这个单元不缺旁白配音，也不该再叠一条 TTS 音轨。
+        if media.video_carries_narration:
             continue
         if media.narration_duration_us is None:
             issues.append(timeline_issue(IssueCode.NARRATION_MISSING, clip_ids=(clip.id,), unit_id=clip.unit_id))

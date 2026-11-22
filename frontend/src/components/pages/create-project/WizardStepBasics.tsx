@@ -1,6 +1,6 @@
 import { useId, type Ref } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, FileText, Sparkles, type LucideIcon } from "lucide-react";
+import { Check, FileText, PenLine, Sparkles, type LucideIcon } from "lucide-react";
 import { cn } from "cn";
 import { Input } from "@/components/ui/input";
 import type { CreationMode } from "@/types";
@@ -18,7 +18,7 @@ const ASPECT_RATIOS = [
   { ratio: "16:9", labelKey: "landscape_16_9", glyph: "h-2 w-3.5" },
 ] as const;
 
-/** 创作模式两张单选卡：副标题说明剧本从哪里来。 */
+/** 创作模式单选卡：副标题说明剧本从哪里来。 */
 const CREATION_MODES: { mode: CreationMode; labelKey: string; hintKey: string; icon: LucideIcon }[] = [
   {
     mode: "ai_original",
@@ -31,6 +31,12 @@ const CREATION_MODES: { mode: CreationMode; labelKey: string; hintKey: string; i
     labelKey: "creation_mode_source_import",
     hintKey: "creation_mode_source_import_hint",
     icon: FileText,
+  },
+  {
+    mode: "custom",
+    labelKey: "creation_mode_custom",
+    hintKey: "creation_mode_custom_hint",
+    icon: PenLine,
   },
 ];
 
@@ -78,7 +84,7 @@ export function WizardStepBasics({ value, onChange, titleRef }: WizardStepBasics
       </div>
 
       <WizardSection title={<span id={creationId}>{t("creation_mode")}</span>}>
-        <div role="radiogroup" aria-labelledby={creationId} className="grid grid-cols-2 gap-2.5">
+        <div role="radiogroup" aria-labelledby={creationId} className="grid grid-cols-3 gap-2.5">
           {CREATION_MODES.map(({ mode, labelKey, hintKey, icon: Icon }) => {
             const selected = value.creationMode === mode;
             return (

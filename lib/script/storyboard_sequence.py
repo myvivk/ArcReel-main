@@ -249,18 +249,29 @@ def resolve_storyboard_video_slots(
     items: Sequence[Any],
     id_field: str,
     resource_id: str,
+    use_previous: bool = True,
+    use_grid: bool = True,
 ) -> StoryboardVideoSlots:
-    """Project the complete episode sequence without extracting or writing media."""
+    """Project the complete episode sequence without extracting or writing media.
+
+    ``use_previous=False`` 不承接上一镜的视频 / 末帧 / 宫格：自定义创作每镜独立以本镜分镜图为
+    首帧，不把上一镜的画面带进这一次请求。``use_grid=False`` 忽略旧宫格绑定，直接以
+    ``generated_assets.storyboard_image`` 这一张最新产图作为唯一参考帧。
+    """
     resolved = find_storyboard_item(items, id_field, resource_id)
     if resolved is None:
         raise KeyError(f"scene/segment not found: {resource_id}")
     item, _ = resolved
-    cells = resolve_storyboard_video_cells(project_path=project_path, resource_id=resource_id, item=item)
-    previous = resolve_previous_storyboard_source(project_path, items, id_field, resource_id)
+    cells = resolve_storyboard_video_cells(
+        project_path=project_path, resource_id=resource_id, item=item, use_grid=use_grid
+    )
+    previous = resolve_previous_storyboard_source(project_path, items, id_field, resource_id) if use_previous else None
     if previous is not None:
         start = previous
     else:
-        opening, _ = resolve_storyboard_video_inputs(project_path=project_path, resource_id=resource_id, item=item)
+        opening, _ = resolve_storyboard_video_inputs(
+            project_path=project_path, resource_id=resource_id, item=item, use_grid=use_grid
+        )
         start = StoryboardFrameSource(
             opening, resource_id, "grid_cell" if cells else "storyboard", 0 if cells else None
         )
@@ -361,6 +372,7 @@ def resolve_storyboard_video_reference_images(
     project_path: Path,
     resource_id: str,
     item: dict[str, object],
+    use_grid: bool = True,
 ) -> tuple[Path, ...]:
     """Resolve the ordered storyboard cells in stable ``K0``, ``K1`` order.
 
@@ -370,7 +382,7 @@ def resolve_storyboard_video_reference_images(
     """
     assets = get_generated_assets(item)
     grid = assets.get("shot_grid")
-    if isinstance(grid, dict) and isinstance(grid.get("cell_paths"), list):
+    if use_grid and isinstance(grid, dict) and isinstance(grid.get("cell_paths"), list):
         cell_paths = grid.get("cell_paths")
         if not isinstance(cell_paths, list) or not cell_paths:
             raise StoryboardImageBindingRequired(f"shot grid cell bindings missing: {resource_id}")
@@ -393,14 +405,42 @@ def resolve_storyboard_video_reference_images(
     return (storyboard_file,)
 
 
+def uses_confirmed_storyboard_grid(item: dict[str, Any]) -> bool:
+    """当前分镜的视频参考图是否取自已确认的 K 帧宫格。
+
+    ``generated_assets.storyboard_image`` 是当前正在使用的唯一产物路径：它落在宫格的
+    合成图或切图里时按 K 帧走；换成自定义生图路径或没有宫格时按单图走。宫格与自定义
+    生图互斥，因此不需要比较时间戳，读当前绑定即可判断最新产物是谁。
+    """
+
+    assets = get_generated_assets(item)
+    storyboard = assets.get("storyboard_image")
+    grid = assets.get("shot_grid")
+    grid_paths: set[str] = set()
+    if isinstance(grid, dict):
+        composite = grid.get("composite_path")
+        if isinstance(composite, str):
+            grid_paths.add(composite)
+        cells = grid.get("cell_paths")
+        if isinstance(cells, list):
+            grid_paths.update(path for path in cells if isinstance(path, str))
+    if isinstance(storyboard, str) and storyboard:
+        return storyboard in grid_paths
+    # 存量网格可能只登记了宫格绑定、没写 storyboard_image；此时宫格仍是当前产物。
+    return bool(grid_paths)
+
+
 def resolve_storyboard_video_inputs(
     *,
     project_path: Path,
     resource_id: str,
     item: dict[str, object],
+    use_grid: bool = True,
 ) -> tuple[Path, Path | None]:
     """Resolve the current shot's fallback opening image and final image cell."""
-    cells = resolve_storyboard_video_cells(project_path=project_path, resource_id=resource_id, item=item)
+    cells = resolve_storyboard_video_cells(
+        project_path=project_path, resource_id=resource_id, item=item, use_grid=use_grid
+    )
     if cells:
         start = cells[0]
         end = cells[-1] if len(cells) > 1 else None
@@ -416,13 +456,49 @@ def resolve_storyboard_video_inputs(
     return storyboard_file, None
 
 
+def resolve_confirmed_storyboard_reference_slots(
+    *,
+    project_path: Path,
+    resource_id: str,
+    item: Mapping[str, Any],
+) -> StoryboardVideoSlots:
+    """当前分镜已确认宫格的全部 K 帧，按参考图模式排成槽位。
+
+    视频固定下发本镜自己的 K0…Kn：不掺上一镜的视频 / 末帧，也不发首尾帧槽。槽位的
+    ``frames`` 因此就是全部 K 帧的按序参考图。宫格未确认、绑定不完整或任一 K 帧不可读时
+    抛 :class:`StoryboardImageBindingRequired` / :class:`StoryboardImageUnavailable`。
+    """
+
+    require_confirmed_storyboard_grid(item, resource_id)
+    cells = resolve_storyboard_video_cells(
+        project_path=project_path,
+        resource_id=resource_id,
+        item=dict(item),
+        use_grid=True,
+    )
+    if not cells:
+        raise StoryboardImageBindingRequired(f"confirmed shot grid cell bindings missing: {resource_id}")
+    sources = tuple(StoryboardFrameSource(path, resource_id, "grid_cell", index) for index, path in enumerate(cells))
+    return StoryboardVideoSlots(
+        start=sources[0],
+        references=sources[1:],
+        end=None,
+        cell_count=len(sources),
+        continues_previous=False,
+        reference_only=True,
+    )
+
+
 def resolve_storyboard_video_cells(
     *,
     project_path: Path,
     resource_id: str,
     item: dict[str, object],
+    use_grid: bool = True,
 ) -> tuple[Path, ...]:
     """Resolve confirmed grid cells in their temporal ``K0`` … ``Kn`` order."""
+    if not use_grid:
+        return ()
     assets = get_generated_assets(item)
     grid = assets.get("shot_grid")
     if not isinstance(grid, dict) or not isinstance(grid.get("cell_paths"), list):

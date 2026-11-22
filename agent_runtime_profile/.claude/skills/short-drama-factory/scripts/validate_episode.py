@@ -26,6 +26,10 @@
     E12 密度拍数: ceil(本集秒数 / 2) 拍（△ 动作或对白）      FAIL(不足)
     E13 道具行: 每行一个「名称｜外观」，同集不重复，未入戏 WARN   FAIL/WARN
     E14 角色外观: [人物] 每个角色须带 ≥8 字外观，必要时与人物圣经一致 FAIL
+    E17 爆点密度: 每 30 秒窗口至少 1 个可见冲突动作，且每分钟 >=2 个   WARN
+          口径见 references/hongguo-platform-data.md §二：爆点必须落成动作，
+          只有情绪词（怒/惊/悲）不算——情绪要演出来，这与「能演的不说」同一原则
+    E18 爆点前倾: 末窗爆点 >= 前半全部窗口(防集尾才发力)                WARN
 退出码: 0=通过(可含WARN), 1=FAIL, 2=用法错误
 """
 
@@ -98,6 +102,20 @@ CONFLICT_SIGNALS = [
 ]
 
 BREAK_WORDS = ["断章", "卡点", "黑屏", "悬念"]
+
+#: E17/E18 爆点口径（references/hongguo-platform-data.md §二）：一拍里出现**可见的冲突动作或威胁**。
+#: 刻意不收单纯的「怒 / 惊 / 悲 / 急」——情绪必须落成动作才算爆点，否则任何含「怒」的行都会
+#: 被算成爆点，密度门就失去区分度（实测：收「怒」时 EP2 首拍「脸上骤怒」会被误判命中）。
+BURST_SIGNALS = re.compile(
+    r"耳光|巴掌|掐|攥住|抓住|揪|推倒|踹|踢|砸|摔|撕|扯|夺|抢|扇|抽|抡|"
+    r"碎裂|迸溅|渗血|流血|骨裂|折断|一拧|反手|扣住|"
+    r"刀|枪|剑|刃|逼问|威胁|冷笑|吼|喝问|质问|"
+    r"跪下|跪着|滚|废了|找死|住手|放开|顶在|抵住|拖|拽|按在|压在|爆炸|炸|崩"
+)
+#: 爆点密度门：每 30 秒一个评估窗口，窗口内至少 1 个爆点；整集每分钟至少 2 个。
+#: 红果实测是「每分钟 3～4 个」，这里取 2 作硬底线——再高会把单拍结构合理的剧本误判。
+BURST_WINDOW_SECONDS = 30
+BURST_MIN_PER_MINUTE = 2
 
 REDLINE_WORDS = [
     "断肢",
@@ -260,6 +278,26 @@ def beat_count(text):
     return sum(bool(line.strip().startswith("△") or _is_dialogue(line)) for line in text.splitlines())
 
 
+def burst_windows(text, seconds):
+    """按 ``BURST_WINDOW_SECONDS`` 均分全集的窗口，返回每个窗口的爆点计数。
+
+    窗口按拍数等比切分而不是按行号：一台词三行只算一拍，按行切会让对白密集的段落被高估。
+    没有拍时返回空列表，E17 由调用方跳过（空剧本的拍数问题由 E12 报）。
+    """
+    beats = [line.strip() for line in text.splitlines() if line.strip().startswith("△") or _is_dialogue(line)]
+    if not beats or seconds <= 0:
+        return []
+    count = max(1, round(seconds / BURST_WINDOW_SECONDS))
+    return [
+        sum(
+            1
+            for beat in beats[len(beats) * index // count : len(beats) * (index + 1) // count]
+            if BURST_SIGNALS.search(beat)
+        )
+        for index in range(count)
+    ]
+
+
 def _split_character_entries(value):
     entries, current, depth = [], [], 0
     for char in value:
@@ -323,9 +361,10 @@ def first_content_lines(text, n=3):
     out = []
     for line in text.splitlines():
         s = line.strip()
-        if not s or s.startswith(
-            ("#", ">", "第", "【所属", "【黄金", "【情绪", "【本集时长", "[场景", "[人物", "【场景", "【人物")
-        ):
+        # 结构性元数据行一律不进「前3秒内容」：头部字段（【】）与场景/人物/道具声明（[]）。
+        # 曾只列到 [人物]，漏了 [道具]，导致道具外观行被当成首个内容行、E4 在道具名里找冲突词
+        # 必然误判；按首字符跳过比逐项枚举更不容易再漏下一类声明。
+        if not s or s.startswith(("#", ">", "第", "[", "【")):
             continue
         out.append(s)
         if len(out) >= n:
@@ -333,12 +372,16 @@ def first_content_lines(text, n=3):
     return out
 
 
-def validate(text, prev_texts=(), profile="auto", bible=None):
+def validate(text, prev_texts=(), profile="auto", bible=None, net_range=None):
+    """``net_range`` 覆盖 E1 的正文体量区间（供原文导入按单集目标时长推导）。
+
+    None 时沿用本脚本的档位区间，短剧工厂交付链路行为不变。
+    """
     profile = resolve_profile(text, profile)
     prof = PROFILES[profile]
     fails, warns = [], []
     nc = net_chars(text)
-    lo, hi = net_band(text, profile)
+    lo, hi = net_range if net_range is not None else net_band(text, profile)
     if not (lo <= nc <= hi):
         kind = "漫剧" if is_anime(text) else "实拍"
         fails.append(f"E1 [{profile}] 剧本文本体量 {nc} 不在 {lo}~{hi} 区间（{kind}档）")
@@ -473,6 +516,31 @@ def validate(text, prev_texts=(), profile="auto", bible=None):
     ]
     if label_lines:
         warns.append(f"E15 动作行偏短、多半只有标签没有可见结果: {'；'.join(label_lines[:3])}")
+
+    # E17/E18 爆点密度（references/hongguo-platform-data.md §二）：红果实测每分钟 3～4 个，
+    # 这里只卡底线 2 个/分钟 + 每 30 秒窗口不空窗。判 WARN 不判 FAIL：爆点是平台侧留存指标，
+    # 不是剧本结构的硬约束；硬拦会让存量合格剧本无法交付。
+    windows = burst_windows(text, seconds)
+    if windows:
+        silent = [index for index, hits in enumerate(windows) if hits == 0]
+        if silent:
+            spans = "、".join(
+                f"{index * BURST_WINDOW_SECONDS}~{(index + 1) * BURST_WINDOW_SECONDS} 秒" for index in silent
+            )
+            warns.append(
+                f"E17 爆点空窗：{spans} 内没有任何可见冲突动作或威胁；"
+                "补一个看得见的施压/反击动作，不要用情绪词（怒/惊/悲）代替"
+            )
+        total = sum(windows)
+        per_minute = total / (seconds / 60) if seconds else 0.0
+        if per_minute < BURST_MIN_PER_MINUTE:
+            warns.append(
+                f"E18 爆点密度 {total} 个 / {seconds} 秒 = {per_minute:.1f} 个/分钟，低于 {BURST_MIN_PER_MINUTE} 下限；"
+                "红果实测每分钟 3~4 个，动作段与台词段需交替推进"
+            )
+        # 末窗独大：只用到集尾才发力，前段全靠说明。
+        if len(windows) >= 2 and windows[-1] >= max(1, sum(windows[:-1])):
+            warns.append("E18 爆点后置：末窗爆点不少于前半全部窗口之和；压强要逐步抬起，不要把冲突堆到集尾")
 
     return fails, warns, nc
 
@@ -685,6 +753,30 @@ def self_test():
     f, _, _ = validate(long_good + "[场景]：内景·车库·夜\n[场景]：内景·天台·夜\n")
     if not any("E3" in x for x in f):
         print("FAIL self-test: 长档 4 场景应报 E3")
+        ok = 0
+
+    # 回归6: E17/E18 爆点密度。合格样本（GOOD）不得报爆点问题；
+    # 全片无冲突动作、只有情绪词与说明的样本，必须同时报空窗与密度不足。
+    f, w, _ = validate(GOOD)
+    if [x for x in w if x.startswith(("E17", "E18"))]:
+        print("FAIL self-test: GOOD 样例不应报 E17/E18:", [x for x in w if x.startswith(("E17", "E18"))])
+        ok = 0
+    flat = (
+        "第【1】集\n【本集时长】：60 秒\n[场景]：内景·书房·日\n"
+        "[人物]：甲（长子｜圆脸、短发，穿深色短袍）\n"
+        + "".join(f"△ 第{i}次他坐在窗边，望着院子出神，神色复杂。\n" for i in range(30))
+        + "【本集断章卡点】：天色转暗。（黑屏）\n"
+    )
+    f, w, _ = validate(flat)
+    if not any("E17" in x for x in w):
+        print("FAIL self-test: 全片无冲突动作应报 E17 空窗")
+        ok = 0
+    if not any("E18" in x for x in w):
+        print("FAIL self-test: 爆点密度为 0 应报 E18")
+        ok = 0
+    # 情绪词不算爆点：只有「怒/惊/悲」的行不得把空窗填掉。
+    if sum(burst_windows("△ 他骤然怒了。\n△ 他惊住。\n", 60)):
+        print("FAIL self-test: 单纯情绪词不应计为爆点")
         ok = 0
 
     print("[+] self-test PASSED" if ok else "[-] self-test FAILED")

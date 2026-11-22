@@ -48,7 +48,7 @@ def _build_video_visual_basis(
 def build_storyboard_video_visual_basis(
     *,
     prompt: object,
-    storyboard_image: Path,
+    storyboard_image: Path | None,
     end_frame_image: Path | None,
     aspect_ratio: object,
     provider_id: str,
@@ -67,6 +67,7 @@ def build_storyboard_video_visual_basis(
     reference_audio_speakers: Sequence[str] = (),
     reference_audio_targets: Sequence[int] | None = None,
     frame_evidence: Sequence[Mapping[str, object]] = (),
+    include_narration: bool = False,
 ) -> ArtifactBasis:
     """Describe the request facts that determine one storyboard video prompt and frames."""
 
@@ -80,9 +81,12 @@ def build_storyboard_video_visual_basis(
             content_mode=content_mode,
             voice_characters=voice_characters if isinstance(voice_characters, dict) else None,
             spec=resolve_video_prompt_spec(provider_id, model_id, declared=prompt_spec),
+            include_narration=include_narration,
         )
     )
-    files = [("storyboard", storyboard_image)]
+    files: list[tuple[str, Path]] = []
+    if storyboard_image is not None:
+        files.append(("storyboard", storyboard_image))
     if end_frame_image is not None:
         files.append(("end_frame", end_frame_image))
     files.extend((f"reference_image_{index}", path) for index, path in enumerate(reference_images))

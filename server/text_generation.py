@@ -19,7 +19,7 @@ from lib.script.prompt_authoring_scope import (
     PromptOverwriteRequired,
     prompt_overwrite_with_text,
 )
-from lib.script.script_generator import PromptAuthoringTargetError, ScriptGenerator
+from lib.script.script_generator import PromptAuthoringRejected, PromptAuthoringTargetError, ScriptGenerator
 from lib.script.script_skeleton import resolve_declared_kind
 from lib.script.storyboard_mentions import render_storyboard_mention_warnings, storyboard_mention_warnings
 from lib.workflow.operation_admission import AdmissionReason, OperationAdmission
@@ -173,6 +173,7 @@ async def generate_episode_script(
     instructions = _instructions(request.instructions)
     project_path = projects.get_project_path(project_name)
     declared_prompt_spec: str | None = None
+    declared_video_backend: tuple[str, str] | None = None
     try:
         from server.services.tasks.generation_context import VideoLaneRequest, resolve_generation_context
 
@@ -185,9 +186,14 @@ async def generate_episode_script(
             video=VideoLaneRequest(generation_type="r2v"),
         )
         declared_prompt_spec = context.video.prompt_spec
+        declared_video_backend = (
+            context.video.provider_model.provider_id,
+            context.video.provider_model.model_id,
+        )
     except Exception:
         # 写作侧拿不到端点规范时退回按 provider/model 名匹配，不阻断提示词编写。
         declared_prompt_spec = None
+        declared_video_backend = None
     await asyncio.to_thread(
         prompt_authoring_preflight,
         project_path,
@@ -205,6 +211,7 @@ async def generate_episode_script(
                 project_path,
                 config_resolver=config_resolver,
                 video_prompt_spec=declared_prompt_spec,
+                video_backend_ref=declared_video_backend,
             )
             prompt = await generator.build_prompt(
                 episode,
@@ -219,6 +226,7 @@ async def generate_episode_script(
             project_path,
             config_resolver=config_resolver,
             video_prompt_spec=declared_prompt_spec,
+            video_backend_ref=declared_video_backend,
         )
         rewritten: list[str] = []
         skipped: list[str] = []
@@ -231,6 +239,15 @@ async def generate_episode_script(
             overwrite_revision=request.overwrite_revision,
             rewritten_entry_ids=rewritten,
             skipped_entry_ids=skipped,
+        )
+    except PromptAuthoringRejected as exc:
+        # 校验没过不是调用失败：不结束会话，把逐条缺陷交还 Agent，由用户决定是否继续返修。
+        details = "\n".join(f"- {entry_id or '整批'}：{reason}" for entry_id, reason in exc.failures)
+        return TextGenerationResult(
+            "⛔ 分镜提示词未写入：自动返修后仍有条目未通过校验。\n"
+            f"{details}\n"
+            "已停止自动返修。请把上面的缺陷逐条告诉用户，由用户决定是否继续返修；"
+            "用户同意后，用 entry_ids 点名这些条目并传 rewrite=true（已有提示词会先返回覆盖确认）。"
         )
     except PromptOverwriteRequired as exc:
         raise _prompt_overwrite_error(_describe(projects, project_name, episode), exc) from exc
@@ -254,7 +271,15 @@ async def generate_episode_script(
             f"   要覆盖已有视觉层请用 entry_ids 点名并传 rewrite=true；{redo}。"
         )
     rewritten_note = "、".join(rewritten)
-    summary = f"✅ 剧本生成完成: {result_path}\n   本次编写条目: {rewritten_note}{fields_note}{skipped_note}"
+    # 校验必须在回执里自证：用户与 Agent 都不该只看到「已写入」而不知道跑过哪些门。
+    validation_note = (
+        "\n   已通过：标准分镜提示词 lint、动态时间轴/承接/资产校验、八维质量评测（动作密度、物理可行性、空间调度）"
+        if "image_prompt" in written_fields
+        else ""
+    )
+    summary = (
+        f"✅ 剧本生成完成: {result_path}\n   本次编写条目: {rewritten_note}{fields_note}{validation_note}{skipped_note}"
+    )
     warnings = await asyncio.to_thread(_rewritten_mention_warnings, projects, project_name, result_path, rewritten)
     summary += _unbound_mentions_note(warnings)
     return TextGenerationResult(summary, warnings)

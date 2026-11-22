@@ -9,6 +9,7 @@ import {
   Package,
   PanelLeftClose,
   PanelLeftOpen,
+  PenLine,
   Plus,
   Search,
   Users,
@@ -28,7 +29,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useProjectsStore } from "@/stores/projects-store";
 import { useCostStore } from "@/stores/cost-store";
 import { useDemoWorkbench } from "@/onboarding/use-demo-workbench";
-import { isSourceImport } from "@/utils/creation-mode";
+import { isCustomCreation, isSourceImport } from "@/utils/creation-mode";
 import { normalizeRoute } from "@/utils/generation-mode";
 import { CreateEpisodeDialog } from "@/components/canvas/episodes/CreateEpisodeDialog";
 import { episodesViewPath } from "@/components/canvas/episodes/episodes-view-model";
@@ -72,6 +73,8 @@ export function AssetSidebar({ collapsed, onCollapsedChange }: AssetSidebarProps
   const demoMode = useDemoWorkbench();
   // 导入原文项目没有故事规划：剧本来自用户原文，入口全部收在集页剧本视图里。
   const sourceImport = isSourceImport(currentProjectData);
+  // 自定义创作不经过 AI 剧本：没有故事规划入口。
+  const customCreation = isCustomCreation(currentProjectData);
   const route = normalizeRoute(currentProjectData?.generation_mode);
 
   useEffect(() => {
@@ -91,8 +94,10 @@ export function AssetSidebar({ collapsed, onCollapsedChange }: AssetSidebarProps
   });
 
   const navItems: NavItem[] = [
-    { key: "overview", path: "/", label: t("dashboard:workspace_nav_overview"), icon: LayoutDashboard },
-    ...(demoMode || sourceImport ? [] : [
+    ...(customCreation
+      ? [{ key: "custom", path: "/custom", label: t("dashboard:creation_mode_custom"), icon: PenLine }]
+      : [{ key: "overview", path: "/", label: t("dashboard:workspace_nav_overview"), icon: LayoutDashboard }]),
+    ...(demoMode || sourceImport || customCreation ? [] : [
       { key: "story", path: "/story", label: t("dashboard:story_title"), icon: BookOpen },
     ]),
     // 演示项目后端不存在，广告/短片恒单集、不经分集：隐藏入口而非渲染必然报错或无意义的页面

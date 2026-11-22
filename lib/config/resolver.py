@@ -268,7 +268,7 @@ def video_bucket_for_request(
 ) -> VideoGenerationType:
     """按项目生成模式 + 本次帧模式定桶。
 
-    Storyboard 的 ``frame_mode=reference`` 实际下发的是 K 帧参考图（没有首帧/尾帧），
+    Storyboard 的 ``frame_mode=reference`` 实际下发的是资产参考图（没有首帧/尾帧/K 帧），
     语义上属于 r2v；只看 ``generation_mode`` 会把它错判成 i2v，进而用 ``first_frame``
     去卡一个只有参考图入口的模型。``first_last`` 仍走 i2v；``reference_video`` 恒为 r2v。
     """

@@ -102,7 +102,7 @@ export const APP_TOP_LEVEL_ROUTES = [ROUTE_APP, ROUTE_APP_PROJECTS, ROUTE_APP_SE
 export const WORKSPACE_ROUTE_SETTINGS = "settings";
 
 /** 项目设置的分页，即地址参数 `tab` 的取值，顺序同侧栏；缺省或无法识别时落在 `basics`。 */
-export const PROJECT_SETTINGS_TABS = ["basics", "style", "models", "voice", "memory", "agent"] as const;
+export const PROJECT_SETTINGS_TABS = ["basics", "style", "models", "voice", "memory", "agent", "skill"] as const;
 export type ProjectSettingsTab = (typeof PROJECT_SETTINGS_TABS)[number];
 
 /**
@@ -125,6 +125,8 @@ export const WORKSPACE_ROUTE_SCENES = "scenes";
 export const WORKSPACE_ROUTE_PROPS = "props";
 export const WORKSPACE_ROUTE_PRODUCTS = "products";
 export const WORKSPACE_ROUTE_EPISODES = "episodes";
+/** 自定义创作固定工作台：资产条 + 左侧镜号 + 右侧单镜详情。 */
+export const WORKSPACE_ROUTE_CUSTOM = "custom";
 
 /** 集页的视图查询参数：`?view=edit` 打开剪辑视图，缺省为分镜视图；`tl` 指定打开哪条剪辑时间线。 */
 export const EPISODE_VIEW_PARAM = "view";
@@ -154,6 +156,11 @@ export function episodeSourceViewPath(episode: number): string {
   return `/${WORKSPACE_ROUTE_EPISODES}/${episode}?${query.toString()}`;
 }
 
+/** 项目工作区内打开自定义创作固定工作台的相对路径。 */
+export function customStudioPath(): string {
+  return `/${WORKSPACE_ROUTE_CUSTOM}`;
+}
+
 /** 无子路径、直接匹配的工作区叶子路由段。`episodes` 除了「分集」视图本身还接受 `/:episodeId`（集页），
  *  在下面的正则里额外拼一条 `episodes/[^/]+` 分支覆盖后者。 */
 const WORKSPACE_STATIC_LEAF_ROUTES = [
@@ -163,6 +170,7 @@ const WORKSPACE_STATIC_LEAF_ROUTES = [
   WORKSPACE_ROUTE_SCENES,
   WORKSPACE_ROUTE_PROPS,
   WORKSPACE_ROUTE_PRODUCTS,
+  WORKSPACE_ROUTE_CUSTOM,
 ] as const;
 
 /**

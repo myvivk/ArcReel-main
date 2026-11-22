@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +27,9 @@ from lib.i18n import _ as translate
 from lib.infra.api_errors import ApiError
 from lib.infra.async_thread import run_sync_transaction
 from lib.infra.schema_guards import is_int
-from lib.script.grid.shot_grid_manager import ShotGridManager
+from lib.script.grid.shot_grid_manager import ShotGridManager, select_shot_grids
 from lib.script.grid.shot_models import ShotGrid
+from lib.script.storyboard_sequence import get_storyboard_items
 from server.media_tools.context import (
     GenerationToolValue,
     RequestedIds,
@@ -45,7 +46,7 @@ from server.services.admission.storyboard_batch import (
     shot_grid_task_specs,
     write_shot_grid_records,
 )
-from server.services.shot_grid_config import author_grid_cells, save_grid_config
+from server.services.shot_grid_config import author_grid_cells, save_grid_config, unconfirm_grid
 from server.tool_runtime import (
     CallerContext,
     ProjectScope,
@@ -60,6 +61,7 @@ logger = logging.getLogger(__name__)
 
 _AUTHOR_OPERATION = "author_shot_grid_prompt"
 _CONFIGURE_OPERATION = "configure_shot_grid"
+_UNCONFIRM_OPERATION = "unconfirm_shot_grid"
 
 _EPISODE_FROM_SCRIPT = re.compile(r"episode_(\d+)\.json")
 
@@ -161,6 +163,56 @@ async def author_shot_grid_prompt(
     )
 
 
+class UnconfirmShotGridRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    script: ScriptFilename = Field(description="剧本纯文件名（不含目录），如 episode_1.json")
+    shot_id: str = Field(min_length=1, max_length=200, description="分镜 ID，如 E1S01")
+
+
+async def unconfirm_shot_grid(
+    request: ToolRequest[UnconfirmShotGridRequest],
+    scope: ProjectScope,
+    _caller: CallerContext,
+    services: Services,
+) -> ToolOutcome[dict[str, Any]]:
+    """解除一个分镜参考素材的确认与绑定，不付费也不入队。
+
+    与 Web 分镜详情里的「取消确认」是同一份实现；重做已确认 K 帧前必须先过这一步。
+    """
+
+    value = request.value
+    try:
+        manager = ShotGridManager(services.projects.get_project_path(scope.project_name))
+        # 与路由、工作流共用同一个选择器：脚本绑定优先，否则取最新生效的一条。
+        # 直接扫最新文件会把历史快照当成当前记录，解除确认就落不到真正挡路的那一条。
+        items, id_field, _, _, _ = get_storyboard_items(services.projects.load_script(scope.project_name, value.script))
+        grid = manager.find(
+            script_file=value.script, shot_id=value.shot_id, items=items, id_field=id_field
+        )
+        if grid is None:
+            return tool_problem(
+                f"分镜 {value.shot_id} 还没有参考素材记录，没有可取消的确认。",
+                code="shot_grid_missing",
+                params={"shot_id": value.shot_id},
+            )
+        was_confirmed = grid.status == "confirmed"
+        released = await run_sync_transaction(unconfirm_grid, services.projects, scope.project_name, grid_id=grid.id)
+    except ApiError as exc:
+        return _api_problem(exc)
+    except Exception as exc:
+        logger.exception("%s 失败", _UNCONFIRM_OPERATION)
+        return tool_error(_UNCONFIRM_OPERATION, exc)
+    return ToolOutcome(
+        value={
+            "shot_id": released.shot_id,
+            "grid_id": released.id,
+            "status": released.status,
+            "was_confirmed": was_confirmed,
+        }
+    )
+
+
 async def configure_shot_grid(
     request: ToolRequest[ConfigureShotGridRequest],
     scope: ProjectScope,
@@ -201,16 +253,36 @@ async def configure_shot_grid(
     )
 
 
-def _confirmed_requested(project_path: Path, script_file: str, shot_ids: list[str] | None) -> list[str]:
-    """点名重做里已经确认过参考素材的分镜：整批准入前拒绝，指引先取消确认（R7）。"""
+def _confirmed_requested(
+    project_path: Path,
+    script_file: str,
+    shot_ids: list[str] | None,
+    *,
+    items: Sequence[Any] = (),
+    id_field: str = "scene_id",
+) -> list[str]:
+    """点名重做里已经确认过参考素材的分镜：整批准入前拒绝，指引先取消确认（R7）。
+
+    只看每个分镜当前生效的那一条（脚本绑定优先，否则最新）。重新生成会留下仍为
+    ``confirmed`` 的历史快照；把历史也算进来，取消确认后批量入口会永远被挡住。
+    """
 
     if not shot_ids:
         return []
     wanted = set(shot_ids)
+    current = select_shot_grids(
+        (
+            grid
+            for grid in ShotGridManager(project_path).list_all()
+            if grid.script_file == script_file and grid.shot_id in wanted
+        ),
+        items=items,
+        id_field=id_field,
+    )
     return [
-        grid.shot_id
-        for grid in ShotGridManager(project_path).list_all()
-        if grid.script_file == script_file and grid.status == "confirmed" and grid.shot_id in wanted
+        shot_id
+        for shot_id in dict.fromkeys(shot_ids)
+        if current.get(shot_id) is not None and current[shot_id].status == "confirmed"
     ]
 
 
@@ -245,7 +317,10 @@ async def generate_shot_grids(
             requested_ids=shot_ids,
             honor_configured=True,
         )
-        confirmed = _confirmed_requested(loaded.project_path, script_file, shot_ids)
+        items, id_field, _, _, _ = get_storyboard_items(loaded.script)
+        confirmed = _confirmed_requested(
+            loaded.project_path, script_file, shot_ids, items=items, id_field=id_field
+        )
         if confirmed:
             return tool_problem(
                 "分镜 " + "、".join(confirmed) + " 的参考素材已经确认；重做需要先在分镜详情取消确认，"

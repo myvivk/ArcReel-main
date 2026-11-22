@@ -45,4 +45,8 @@ MESSAGES = {
     "voice_label_dashscope_bella": "萌宝 · 可爱小女孩",
     "voice_label_dashscope_eldric_sage": "沧明子 · 智慧长者（男）",
     "voice_label_dashscope_vincent": "田叔 · 沙哑老练（男）",
+    "voice_label_runninghub_male_deep": "中年男声 · 低沉沙哑、语速偏慢",
+    "voice_label_runninghub_female_soft": "青年女声 · 温柔自然",
+    "voice_label_runninghub_male_bright": "青年男声 · 明亮清晰",
+    "voice_label_runninghub_narrator": "纪录片旁白 · 沉稳中性",
 }

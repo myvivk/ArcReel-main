@@ -12,7 +12,6 @@ from lib.references.text_parser import (
     speech_line_description,
     split_speech_line,
 )
-from lib.speech.narration_config import POST_PRODUCTION, project_narration_delivery
 
 
 class SpeechOwner(StrEnum):
@@ -113,6 +112,16 @@ class SpeechPreparation:
     utterances: tuple[SpeechUtterance, ...]
     problems: tuple[SpeechProblem, ...] = ()
 
+    @property
+    def has_narrator(self) -> bool:
+        """这一单元是否有叙述旁白（画外音）文本。
+
+        ``mode`` 仍是「整段的视频发声归属」——既有台词又有画外音时是 ``CHARACTER_SPEECH``。
+        旁白是否需要独立交付、字幕里有没有画外音，都读本属性而不是 ``mode``。
+        """
+
+        return any(utterance.owner is SpeechOwner.NARRATOR and utterance.text.strip() for utterance in self.utterances)
+
 
 @dataclass(frozen=True, slots=True)
 class SpeechAdmission:
@@ -171,20 +180,30 @@ class SpeechAdmissionError(ValueError):
 class SpeechPolicy:
     """Project-level delivery policy for one speech unit.
 
-    后期配音项目里画外音不进视频提示词、由字幕与后期音轨交付，因此允许同一单位里台词与
-    画外音并存；TTS 项目仍要求单一发声归属。
+    台词与画外音可以并存：目标模型有原生音轨时，两者都由同一次视频请求交付（台词由画面
+    里的角色说出、画外音作为旁白段一同下发）；模型无声时画外音仍由 TTS 或后期配音交付。
+    两种情况都不再要求一个单元只有一种发声归属，因此默认允许并存。
+
+    ``allow_character_and_narrator=False`` 只用于必须分开交付的历史口径（如把旁白当作独立
+    音轨、不能与台词同请求的通道），新链路不传它。
     """
 
-    allow_character_and_narrator: bool = False
+    allow_character_and_narrator: bool = True
 
 
+#: 旧名保留：调用方按「严格策略」取默认值的缝不变，取值随行为变更一起改为允许并存。
 STRICT_SPEECH_POLICY = SpeechPolicy()
 
 
 def speech_policy_for_project(project: Mapping[str, object]) -> SpeechPolicy:
-    """按项目旁白交付方式解析发声策略。"""
+    """按项目旁白交付方式解析发声策略。
 
-    return SpeechPolicy(allow_character_and_narrator=project_narration_delivery(project) == POST_PRODUCTION)
+    旁白交付方式（TTS / 后期配音）不再决定能否并存：视频模型有音轨时旁白随视频请求一起
+    下发，两种交付方式都只是无声模型的退路。策略因此恒为允许并存。
+    """
+
+    del project  # 保留入参，调用方按项目解析策略的缝不变
+    return SpeechPolicy()
 
 
 class SpeechComposition:

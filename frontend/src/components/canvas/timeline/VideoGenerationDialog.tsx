@@ -66,10 +66,11 @@ export function VideoGenerationDialog({
   const [model, setModel] = useState(initialModel);
   const [resolution, setResolution] = useState(initialResolution);
   const [audio, setAudio] = useState<boolean | null>(initialAudio);
-  const [binding, setBinding] = useState(initialBinding);
+  const [binding, setBinding] = useState<"prompt" | "reference_audio">(initialBinding);
   const [voiceStyles, setVoiceStyles] = useState<Record<string, string>>({});
   const [bgmName, setBgmName] = useState<string | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
+  const [previewWarnings, setPreviewWarnings] = useState<string[]>([]);
   // 候选视频模型：弹窗里能选的不只是「跟随全局」，用户知道这次要用哪个模型，
   // 提示词格式随模型走，选择权必须在用户手上。
   const [modelOptions, setModelOptions] = useState<{ value: string; label: string }[]>([]);
@@ -105,18 +106,24 @@ export function VideoGenerationDialog({
     let alive = true;
     void API.previewScriptItemPrompts(projectName, segmentId, scriptFile, {
       videoBackend: model || undefined,
+      // 绑定方式尚未落盘也要反映在预览里，否则改成「参考音频」后看不到 <Audio N> 声明。
+      characterVoiceBinding: binding,
     })
       .then((result) => {
         if (!alive) return;
         setPreview(result.video.text ?? result.video.unavailable ?? null);
+        setPreviewWarnings(result.video.warnings ?? []);
       })
       .catch(() => {
-        if (alive) setPreview(null);
+        if (alive) {
+          setPreview(null);
+          setPreviewWarnings([]);
+        }
       });
     return () => {
       alive = false;
     };
-  }, [open, projectName, segmentId, scriptFile, model]);
+  }, [open, projectName, segmentId, scriptFile, model, binding]);
 
   const summary = useMemo(() => {
     const aspect = typeof projectRecord.aspect_ratio === "string" ? projectRecord.aspect_ratio : "16:9";
@@ -234,7 +241,7 @@ export function VideoGenerationDialog({
             <section className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
                 <Label>台词与画外音</Label>
-                <span className="text-xs text-muted-foreground">画外音不送视频，只进字幕/后期</span>
+                <span className="text-xs text-muted-foreground">画外音随视频一起念出；模型无声时改走配音</span>
               </div>
               <UtteranceListEditor
                 utterances={utterances}
@@ -293,7 +300,9 @@ export function VideoGenerationDialog({
                   <select
                     className="h-8 rounded-md border border-input bg-background px-2 text-sm"
                     value={binding}
-                    onChange={(event) => setBinding(event.target.value)}
+                    onChange={(event) =>
+                      setBinding(event.target.value === "reference_audio" ? "reference_audio" : "prompt")
+                    }
                   >
                     <option value="prompt">提示词软约束</option>
                     <option value="reference_audio">参考音频</option>
@@ -367,9 +376,9 @@ export function VideoGenerationDialog({
             <section className="flex flex-col gap-2">
               <Label>帧模式</Label>
               <p className="text-sm">
-                参考图模式
+                资产图 + 分镜提示词 + 已确认 K 帧
                 <span className="block text-xs text-muted-foreground">
-                  K0–K3 全部按参考图按序送；不发首/尾帧，保角色一致性
+                  K 帧优先占用参考图名额，资产图使用剩余名额；未确认 K 帧时不可生成
                 </span>
               </p>
             </section>
@@ -395,6 +404,11 @@ export function VideoGenerationDialog({
               <summary className="cursor-pointer text-sm">
                 查看将按所选模型发送的提示词
               </summary>
+              {previewWarnings.map((warning, index) => (
+                <p key={`${index}:${warning}`} role="status" className="mt-2 text-xs text-warn">
+                  {warning}
+                </p>
+              ))}
               <pre className="relative mt-2 max-h-64 overflow-auto whitespace-pre-wrap text-xs text-muted-foreground">
                 {preview ?? "暂无预览"}
               </pre>

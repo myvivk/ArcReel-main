@@ -92,6 +92,8 @@ interface CharacterVoiceFieldProps {
   name: string;
   /** 声音风格属于编辑单元的字段，由调用方持有。 */
   voiceStyle: string;
+  /** 角色描述：TTS 音色描述据此补性别与年龄。 */
+  profileDescription: string;
   onVoiceStyleChange: (value: string) => void;
   referenceAudio: string | undefined;
   voiceBinding: CharacterVoiceBinding;
@@ -108,6 +110,7 @@ export function CharacterVoiceField({
   projectName,
   name,
   voiceStyle,
+  profileDescription,
   onVoiceStyleChange,
   referenceAudio,
   voiceBinding,
@@ -216,7 +219,14 @@ export function CharacterVoiceField({
       {readOnly ? null : (
         <>
           <div>
-            <VoiceSampleButton projectName={projectName} characterName={name} busy={disabled} onSaved={refresh} />
+            <VoiceSampleButton
+              projectName={projectName}
+              characterName={name}
+              voiceStyle={voiceStyle}
+              profileDescription={profileDescription}
+              busy={disabled}
+              onSaved={refresh}
+            />
           </div>
           <input
             ref={inputRef}

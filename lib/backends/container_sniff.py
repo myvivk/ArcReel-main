@@ -48,6 +48,13 @@ def sniff_container(head: bytes) -> str | None:
         return "image/jpeg"
     if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head.startswith(b"fLaC"):
+        return "audio/flac"
+    # MP3 有两种常见开头：带 ID3 标签的元数据块，或直接以帧同步字（0xFFEx）开始。
+    if head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        return "audio/mpeg"
     if len(head) >= 8 and head[4:8] == b"ftyp":
         return _ISO_BMFF_IMAGE_BRANDS.get(head[8:12], "video/mp4")
     if head.startswith(b"\x1a\x45\xdf\xa3"):

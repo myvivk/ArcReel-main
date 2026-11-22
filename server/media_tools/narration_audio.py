@@ -8,6 +8,7 @@ missing-only 选择只服务于用户显式要求生成旁白配音的这个入�
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,6 +20,8 @@ from lib.artifacts.artifact_activation import (
     resolve_artifact_episode,
 )
 from lib.artifacts.artifact_manifest import ArtifactKey
+from lib.artifacts.version_manager import VersionManager
+from lib.artifacts.video_artifact_facts import current_video_carries_narration
 from lib.generation.generation_queue_client import TaskSpec
 from lib.generation.generation_result import (
     GenerationAction,
@@ -62,7 +65,11 @@ _NARRATION_CONFIG_DETAILS = {
 
 
 def _tts_admission_problem(admission: SpeechAdmission) -> GenerationProblem | None:
-    """Classify why one unit cannot receive narrator TTS, if it cannot."""
+    """Classify why one unit cannot receive narrator TTS, if it cannot.
+
+    判据是「有没有叙述旁白文本」而不是整段的发声归属：同一单元可以既有角色台词又有画外音，
+    这时视频模型负责台词，TTS 只负责画外音那部分文字。
+    """
 
     if not admission.allowed:
         first = admission.problems[0]
@@ -74,13 +81,13 @@ def _tts_admission_problem(admission: SpeechAdmission) -> GenerationProblem | No
             ),
             params={"speech_action": first.action.value},
         )
-    if admission.mode is not SpeechMode.NARRATOR_VOICEOVER:
-        return GenerationProblem(
-            code="tts_not_applicable",
-            detail=f"unit {admission.unit_id} 的发声不属于叙述旁白，不产出 TTS",
-            action=GenerationAction.NONE,
-        )
     if not canonical_narration_text(admission.preparation):
+        if admission.mode is SpeechMode.CHARACTER_SPEECH:
+            return GenerationProblem(
+                code="tts_not_applicable",
+                detail=f"unit {admission.unit_id} 的发声不属于叙述旁白，不产出 TTS",
+                action=GenerationAction.NONE,
+            )
         return GenerationProblem(
             code=GenerationProblemCode.UNIT_REQUEST_INVALID,
             detail=f"unit {admission.unit_id} 没有可合成的旁白文本",
@@ -97,20 +104,33 @@ def _candidates(
     episode: int,
     resolver: ArtifactCurrencyResolver,
     explicit: bool,
+    project_path: Path,
+    video_resource_type: str,
 ) -> tuple[list[GenerationCandidate], dict[str, GenerationProblem]]:
     """Build the addressable TTS units plus the reasons some cannot be generated.
 
-    Units whose speech is not narrator-owned are candidates only when the caller
-    named them: a missing-only sweep must not present them as gaps.
+    Units whose speech has no narrator text are candidates only when the caller
+    named them: a missing-only sweep must not present them as gaps. Units whose
+    current video already voices its narration are never gaps either — its
+    narration is delivered by the provider track, so a TTS pass would double it.
     """
 
+    del resolver  # 保留入参：候选构造与产物状态读取共用调用方的解析身份
     candidates: list[GenerationCandidate] = []
     problems: dict[str, GenerationProblem] = {}
+    versions = VersionManager(project_path)
     for item in items:
         resource_id = item.get(id_field)
         if not isinstance(resource_id, str) or not resource_id:
             continue
         problem = _tts_admission_problem(admit_script_unit(kind, item))
+        # 视频已经把旁白念出来了：它不缺口播，也不该被补齐成第二条旁白音轨。
+        if (
+            problem is None
+            and not explicit
+            and current_video_carries_narration(versions, video_resource_type, resource_id)
+        ):
+            continue
         if problem is not None:
             if not explicit:
                 continue
@@ -175,6 +195,8 @@ async def generate_narration_audio(
             episode=episode,
             resolver=resolver,
             explicit=segment_ids is not None,
+            project_path=services.projects.get_project_path(scope.project_name),
+            video_resource_type="reference_videos" if kind == "video_units" else "videos",
         )
         selection = select_generation_targets(
             candidates=candidates,

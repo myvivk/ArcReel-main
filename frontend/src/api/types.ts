@@ -162,6 +162,33 @@ export interface AgentProfileStatus {
   customized_files: string[];
 }
 
+/** 项目唯一的原文改剧本 skill；保存后下一次生成立即生效。 */
+export interface ScriptRewriteSkill {
+  skill: string;
+  path: string;
+  default_skill: string | null;
+  customized: boolean;
+  /** 分镜提示词编写 skill 的文件 id（默认规则为 "default"）。 */
+  id?: string;
+  /** 模型专用 skill 的显示名；默认规则为空。 */
+  label?: string;
+  /** 是否为当前视频模型实际使用的那一份。 */
+  active?: boolean;
+}
+
+/** 分镜提示词编写 skill 列表的一项（只含元数据，不含正文）。 */
+export interface PromptAuthoringSkillEntry {
+  id: string;
+  label: string;
+  path: string;
+  active: boolean;
+  customized: boolean;
+}
+
+export interface PromptAuthoringSkillList {
+  skills: PromptAuthoringSkillEntry[];
+}
+
 /** Payload for {@link API.createProject}. */
 export interface CreateProjectPayload {
   title: string;
@@ -202,7 +229,7 @@ export interface VideoCapabilitiesQuery {
   usesReferenceImages?: boolean;
 }
 
-/** {@link API.createProject} 的响应；`first_episode` 只在导入原文模式创建时由服务端自动建集后回带。 */
+/** {@link API.createProject} 的响应；`first_episode` 在导入原文与自定义创作模式下由服务端自动建集后回带。 */
 export interface CreateProjectResponse {
   success: boolean;
   name: string;
@@ -232,6 +259,19 @@ export interface SourceImportResult {
   warnings?: string[];
 }
 
+/** 原文在不拆句、不重复反应的前提下能支撑的画面容量。 */
+export interface SourceImportCapacity {
+  supported_beats: number;
+  supported_seconds: number;
+  target_seconds: number;
+  required_beats: number;
+  gap_beats: number;
+  gap_seconds: number;
+  /** ok：够；thin：偏薄；insufficient：不足，导入会被拦下。 */
+  level: "ok" | "thin" | "insufficient";
+  reason: string;
+}
+
 /** {@link API.validateSourceScript} 的响应：模型评估的原文准入结果。 */
 export interface SourceImportValidation {
   ok: boolean;
@@ -240,6 +280,8 @@ export interface SourceImportValidation {
   evidence: string[];
   /** 可改编但需注意的提示（如原文可转口播的素材偏少）。 */
   warnings?: string[];
+  /** 原文容量：生成前就能看到是否撑得起本集。 */
+  capacity?: SourceImportCapacity;
 }
 
 /** {@link API.getSourceImportOriginal} 的响应：本集已保存的原文与同步状态。 */

@@ -225,7 +225,7 @@ class ComfyuiVideoBackend(ProviderJobIdPersistenceMixin):
                     http, path, filename=upload_filename(job_label, "reference_images", path, index)
                 )
             )
-        audio_slots = len(reference_audio_targets(self._definition.get("workflow") or {}))
+        audio_slots = len(reference_audio_targets(self._definition))
         audios: list[str] = []
         for index, path in enumerate((request.reference_audio_files or [])[:audio_slots]):
             audios.append(
@@ -266,12 +266,12 @@ def binding_video_capabilities(definition: Mapping[str, Any]) -> VideoCapabiliti
     （``endpoints.comfyui_endpoint_spec``）与 backend 自己的声明共用这一份，两处不各写一份——
     它们各自喂给能力闸门的不同一段，说的却必须是同一件事。
 
-    参考音频按 workflow 里接到 ``ref_audios.ref_audio_N`` 的 LoadAudio 槽位判定：这类
-    autogrow 音频入口没有独立的绑定语义键，但确实是模型的音色输入通道。``max_prompt_chars``
-    保持默认。
+    参考音频按 ``reference_audios`` 绑定与 workflow 里 ``ref_audios.ref_audio_N`` 槽位的交集
+    判定：绑定决定哪几个 LoadAudio 算参考音频，槽位序号取自连线；键缺失的存量定义沿用全部
+    ``ref_audios.ref_audio_N`` 槽位。``max_prompt_chars`` 保持默认。
     """
     bound = derive_video_capabilities(definition)
-    audio_slots = len(reference_audio_targets(definition.get("workflow") or {}))
+    audio_slots = len(reference_audio_targets(definition))
     return VideoCapabilities(
         text_to_video=bound.text_to_video,
         first_frame=bound.first_frame,

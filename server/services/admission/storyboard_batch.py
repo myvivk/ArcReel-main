@@ -31,7 +31,6 @@ from lib.artifacts.artifact_activation import (
     ArtifactCurrencyResolver,
     active_artifact_currency_resolver,
     resolve_artifact_episode,
-    resolve_usable_storyboard_video_inputs,
 )
 from lib.artifacts.artifact_manifest import ArtifactKey
 from lib.config.resolver import ConfigResolver
@@ -70,13 +69,12 @@ from lib.script.grid.keyframe_parser import (
     parse_scene_shots,
     shot_scene_text,
 )
-from lib.script.grid.shot_grid_manager import ShotGridManager
+from lib.script.grid.shot_grid_manager import ShotGridManager, select_shot_grids
 from lib.script.grid.shot_models import ShotGrid
 from lib.script.grid.shot_prompt_builder import shot_grid_cells
 from lib.script.script_models import get_generated_assets, resolve_content_mode
 from lib.script.script_skeleton import resolve_script_kind
 from lib.script.storyboard_sequence import (
-    StoryboardImageUnavailable,
     build_storyboard_dependency_plan,
     get_storyboard_items,
     storyboard_motion_prompt,
@@ -87,6 +85,7 @@ from server.services.admission.video_batch_admission import (
     admit_storyboard_video_request,
     artifact_state_tickets,
     build_storyboard_video_specs,
+    resolve_narration_delivery,
     resolve_voice_context,
     screen_storyboard_items,
     storyboard_item_id,
@@ -108,7 +107,6 @@ class BatchSkipReason(StrEnum):
     """没有可用产物、却不进这一批的原因；确认框按它列出跳过项。"""
 
     MISSING_PROMPT = "missing_prompt"
-    MISSING_STORYBOARD = "missing_storyboard"
     GENERATING = "generating"
     #: 引用未登记，或引用的资产还没有可用的资产图。
     REFERENCE_UNAVAILABLE = "reference_unavailable"
@@ -501,14 +499,25 @@ class ShotGridBatchPlan:
         return tuple(BatchSkip(unit_id, reasons[unit_id]) for unit_id in self.unit_ids if unit_id in reasons)
 
 
-def _episode_shot_grids(project_path: Path, script_file: str) -> dict[str, ShotGrid]:
-    """这一集剧本名下已建出的宫格记录，按分镜 ID；一条分镜只认排在前的那一个。"""
+def _episode_shot_grids(
+    project_path: Path,
+    script_file: str,
+    *,
+    items: Sequence[Mapping[str, Any]] = (),
+    id_field: str = "scene_id",
+) -> dict[str, ShotGrid]:
+    """这一集剧本名下每个分镜当前生效的宫格记录。
 
-    grids: dict[str, ShotGrid] = {}
-    for grid in ShotGridManager(project_path).list_all():
-        if grid.script_file == script_file:
-            grids.setdefault(grid.shot_id, grid)
-    return grids
+    重新生成会留下旧快照，同一分镜可能有多条记录；按文件名先到先得会把历史快照
+    当成当前记录，导致规划、确认拦截与落盘都对着旧记录判断。统一走 ``select_shot_grids``：
+    脚本显式绑定优先，否则取最新生效的一条。
+    """
+
+    return select_shot_grids(
+        (grid for grid in ShotGridManager(project_path).list_all() if grid.script_file == script_file),
+        items=items,
+        id_field=id_field,
+    )
 
 
 def plan_shot_grid_batch(
@@ -534,7 +543,7 @@ def plan_shot_grid_batch(
 
     items, id_field, char_field, scene_field, prop_field = get_storyboard_items(script)
     items_by_id = {str(item[id_field]): item for item in items if item.get(id_field)}
-    grids = _episode_shot_grids(project_path, script_file)
+    grids = _episode_shot_grids(project_path, script_file, items=items, id_field=id_field)
     confirmed = frozenset(shot_id for shot_id, grid in grids.items() if grid.status == "confirmed")
     selection = select_generation_targets(
         candidates=[
@@ -736,7 +745,7 @@ def write_shot_grid_records(
     """
 
     manager = ShotGridManager(project_path)
-    grids = _episode_shot_grids(project_path, plan.script_file)
+    grids = _episode_shot_grids(project_path, plan.script_file, items=plan.items, id_field=plan.id_field)
     items_by_id = {str(item[plan.id_field]): item for item in plan.items if item.get(plan.id_field)}
     prepared: dict[str, ShotGrid] = {}
     for unit_id in plan.target_ids:
@@ -859,29 +868,15 @@ def _video_skip_reason(
     *,
     unit_id: str,
     generating: frozenset[str],
-    loaded: EpisodeStoryboardScript,
-    resolver: ArtifactCurrencyResolver,
 ) -> BatchSkipReason | None:
+    """视频只缺提示词才跳过；资产图/K 帧缺口交给构造 spec 的那一步逐目标报出。"""
+
     if unit_id in generating:
         return BatchSkipReason.GENERATING
     try:
         storyboard_motion_prompt(item)
     except ValueError:
         return BatchSkipReason.MISSING_PROMPT
-    try:
-        resolve_usable_storyboard_video_inputs(
-            project_path=loaded.project_path,
-            project=loaded.project,
-            episode=loaded.episode,
-            resource_id=unit_id,
-            item=item,
-            resolver=resolver,
-        )
-    except StoryboardImageUnavailable:
-        return BatchSkipReason.MISSING_STORYBOARD
-    except (OSError, ValueError):
-        # 尾帧等其余输入不可用由构造 spec 的那一步拒绝，整批准入如实报出。
-        return None
     return None
 
 
@@ -898,7 +893,7 @@ async def load_storyboard_video_batch_plan(
     """读取这一集的现状，选出没有可用视频的分镜，列出跳过项并对其余分镜判整批准入。
 
     ``video_request_facts`` 缺省时按项目当前配置求值；准入与报价读同一份。视频固定走参考图模式，
-    资产图与已确认 K 帧按实际发出的序列共同编号。
+    `reference_images` 只含资产图，K 帧不参与请求。
     """
 
     loaded = await asyncio.to_thread(load_episode_storyboard_script, projects, project_name, episode_id)
@@ -926,7 +921,7 @@ async def load_storyboard_video_batch_plan(
     candidates: list[dict[str, Any]] = []
     for item in pending:
         unit_id = str(storyboard_item_id(item, id_field))
-        reason = _video_skip_reason(item, unit_id=unit_id, generating=generating, loaded=loaded, resolver=resolver)
+        reason = _video_skip_reason(item, unit_id=unit_id, generating=generating)
         if reason is None:
             candidates.append(item)
         else:
@@ -952,6 +947,7 @@ async def load_storyboard_video_batch_plan(
         voice_characters=await resolve_voice_context(loaded.project, content_mode),
         storyboard_items=clean,
         max_reference_images=facts.max_reference_images if isinstance(facts, VideoRequestFacts) else None,
+        include_narration=await resolve_narration_delivery(loaded.project),
     )
     admission = await admit_storyboard_video_request(
         project_name=project_name,

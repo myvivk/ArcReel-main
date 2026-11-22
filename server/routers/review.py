@@ -38,7 +38,8 @@ async def get_storyboard_score(project_name: str, episode: int, user: CurrentUse
     items, id_field, _, _, _ = get_storyboard_items(script)
     characters = {str(name) for name in (project.get("characters") or {})}
     props = {str(name) for name in (project.get("props") or {})}
-    registered = characters | props | {str(name) for name in (project.get("scenes") or {})}
+    scene_names = {str(name) for name in (project.get("scenes") or {})}
+    registered = characters | props | scene_names
     scenes = []
     previous_text: str | None = None
     for item in items:
@@ -49,7 +50,9 @@ async def get_storyboard_score(project_name: str, episode: int, user: CurrentUse
             registered_names=registered,
             character_names=characters,
             registered_props=props,
+            scene_names=scene_names,
             previous_text=previous_text,
+            has_dialogue=bool(item.get("utterances")),
         )
         scenes.append({"scene_id": str(item.get(id_field, "")), **review})
         previous_text = scene_text
@@ -88,8 +91,10 @@ async def get_reference_review(project_name: str, episode: int, shot_id: str, us
         grid = candidates[0] if candidates else None
     cells = list(grid.cells) if grid is not None else []
     cell_prompts = [cell.prompt for cell in cells]
-    cell_files_exist = [bool(cell.image_path and (project_path / cell.image_path).is_file()) for cell in cells]
+    cell_image_paths = [project_path / cell.image_path if cell.image_path else None for cell in cells]
+    cell_files_exist = [bool(path and path.is_file()) for path in cell_image_paths]
     previous_last_cell: str | None = None
+    previous_last_image_path = None
     if index > 0:
         previous_assets = items[index - 1].get("generated_assets")
         previous_id = (
@@ -102,6 +107,9 @@ async def get_reference_review(project_name: str, episode: int, shot_id: str, us
         )
         if previous_grid is not None and previous_grid.cells:
             previous_last_cell = previous_grid.cells[-1].prompt
+            previous_image = previous_grid.cells[-1].image_path
+            if previous_image:
+                previous_last_image_path = project_path / previous_image
     characters = {str(name) for name in (project.get("characters") or {})}
     props = {str(name) for name in (project.get("props") or {})}
     scenes = {str(name) for name in (project.get("scenes") or {})}
@@ -115,6 +123,8 @@ async def get_reference_review(project_name: str, episode: int, shot_id: str, us
         registered_names=characters | props | scenes,
         character_names=characters,
         prop_names=props,
+        cell_image_paths=cell_image_paths,
+        previous_last_image_path=previous_last_image_path,
     )
     return {"shot_id": shot_id, **result}
 

@@ -43,6 +43,40 @@ https://github.com/ArcReel/ArcReel
 The ArcReel name and logo are not licensed under AGPL-3.0.
 ArcReel 名称与标识不在 AGPL-3.0 授权范围内。
 
+==== Third-party: OnlyShot / 第三方内容：短剧创作方法论 ====
+
+ArcReel 的短剧工厂内置技能包含
+agent_runtime_profile/.claude/skills/short-drama-factory/references/hongguo-platform-data.md，
+其中红果平台的单集规格、节奏数据、主角与反派设计原则、爽点映射与审核红线，初始整理自
+OnlyShot 项目（Copyright (c) A-cat-with-carrots/OnlyShot contributors，MIT License）：
+
+  https://github.com/A-cat-with-carrots/OnlyShot
+  references/red-fruit-data.md
+
+该内容已按 ArcReel 的档位制式与「剧本层不写景别运镜」的分工边界重写，并补充了数据保鲜
+与来源局限说明；重写后的文本仍沿用 MIT 许可。MIT 许可条款：
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.
+
+中文对照：上述红果平台数据整理自 OnlyShot 项目（MIT 许可），已按 ArcReel 的档位制式与
+「剧本层不写景别运镜」的分工重写；重写文本沿用 MIT 许可，保留本声明与许可条款即可使用。
+
 ==== Third-party: FFmpeg / 第三方组件：FFmpeg ====
 
 ArcReel depends on the Python package imageio-ffmpeg (BSD-2-Clause), whose

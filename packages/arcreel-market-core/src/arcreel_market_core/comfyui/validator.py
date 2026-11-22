@@ -27,7 +27,13 @@ from arcreel_market_core.definition_diagnostics import (
 )
 from arcreel_market_core.definition_schema_errors import most_specific, translate_schema_error
 
-from .bindings import BINDING_KEYS_BY_MEDIA_TYPE, REQUIRED_BINDING_KEYS, fps_literals, positive_number, targets_of
+from .bindings import (
+    BINDING_KEYS_BY_MEDIA_TYPE,
+    REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE,
+    fps_literals,
+    positive_number,
+    targets_of,
+)
 from .graph import ancestors, link_of
 from .workflow import is_link, node_inputs
 
@@ -112,7 +118,7 @@ def _semantic_issues(document: Mapping[str, Any]) -> Iterator[DefinitionIssue]:
     bindings: Mapping[str, Any] = document["bindings"]
     workflow: Mapping[str, Any] = document["workflow"]
     media_type = str(document["media_type"])
-    yield from _required_binding_issues(bindings)
+    yield from _required_binding_issues(bindings, media_type)
     yield from _media_type_issues(bindings, media_type)
     yield from _target_issues(bindings, workflow, media_type)
     yield from _collision_issues(bindings, media_type)
@@ -121,9 +127,9 @@ def _semantic_issues(document: Mapping[str, Any]) -> Iterator[DefinitionIssue]:
     yield from _api_key_outside_auth_issues(document)
 
 
-def _required_binding_issues(bindings: Mapping[str, Any]) -> Iterator[DefinitionIssue]:
-    """提示词与产物必须已绑定：空列表与键缺失都不够。"""
-    for key in REQUIRED_BINDING_KEYS:
+def _required_binding_issues(bindings: Mapping[str, Any], media_type: str) -> Iterator[DefinitionIssue]:
+    """必填语义键必须已绑定：空列表与键缺失都不够。音频端点的必填项是文本与产物。"""
+    for key in REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE[media_type]:
         if not bindings.get(key):
             yield DefinitionIssue(
                 join_path("bindings", key), DefinitionErrorCode.COMFYUI_BINDING_REQUIRED, {"binding_key": key}

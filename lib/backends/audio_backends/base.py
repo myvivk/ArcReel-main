@@ -16,6 +16,18 @@ class AudioCapability(StrEnum):
     SPEECH_SPEED = "speech_speed"
 
 
+class VoiceMode(StrEnum):
+    """音色参数的含义。
+
+    ``PRESET`` 是内置音色目录里的 id（如 DashScope 的 Cherry）；``DESCRIPTION`` 是一段自然语言
+    音色描述（如「十五岁少年，嗓音清亮冷峻」），只有这类后端才该把角色的声音风格直接当作音色
+    传入。backend 以可选属性 ``voice_mode`` 声明，未声明按 ``PRESET``。
+    """
+
+    PRESET = "preset"
+    DESCRIPTION = "description"
+
+
 @dataclass(frozen=True)
 class VoiceOption:
     """音色目录条目。``id`` 是合成请求携带的 ``voice`` 参数值，``label`` 是给人看的展示名。"""

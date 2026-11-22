@@ -323,6 +323,7 @@ export function ComfyuiBindingTable({
   const keys = bindingKeysFor(mediaType);
   const statuses = keys.map((key) =>
     rowStatus(key, inference.bindings[key]?.state, bindings[key], {
+      mediaType,
       touched: touched.has(key),
       candidates: inference.bindings[key]?.candidates ?? [],
     }),
@@ -361,7 +362,7 @@ export function ComfyuiBindingTable({
           const status = statuses[index];
           const open = toggled[key] ?? defaultOpen.has(key);
           const panelId = `${panelIdPrefix}-${key}`;
-          const required = isRequiredBindingKey(key);
+          const required = isRequiredBindingKey(key, mediaType);
           // 重导入在这一行留下的记号，显示在条目旁边——折叠着也看得见哪些是沿用、哪些重匹配过。
           const origin = rowOrigin(candidates, targets);
 
@@ -392,7 +393,7 @@ export function ComfyuiBindingTable({
                 <span className="flex min-w-0 items-center gap-1.5 truncate text-xs">
                   {targets && targets.length > 0 ? (
                     <>
-                      {isListBindingKey(key) && targets.length > 1 ? (
+                      {targets.length > 1 && (isListBindingKey(key) || isMultiTargetBindingKey(key)) ? (
                         <span className="text-subtle-foreground">{t("ce_cf_target_count", { n: targets.length })}</span>
                       ) : (
                         <TargetLabel target={targets[0]} />

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useLocation, useParams, useSearch } from "wouter";
 import { useTranslation } from "react-i18next";
-import { AlertCircle, Bot, Brain, Film, Loader2, Mic, Palette, SlidersHorizontal, type LucideIcon } from "lucide-react";
+import { AlertCircle, Bot, Brain, Film, Loader2, Mic, Palette, SlidersHorizontal, Sparkles, type LucideIcon } from "lucide-react";
 
 import { API } from "@/api";
 import {
@@ -35,6 +35,7 @@ import { getCustomProviderModels, getProviderModels } from "@/utils/provider-mod
 
 import { AgentProfileTab } from "./project-settings/AgentProfileTab";
 import { BasicsTab } from "./project-settings/BasicsTab";
+import { ProjectSkillsTab } from "./project-settings/ProjectSkillsTab";
 import {
   buildProjectPatch,
   deriveForm,
@@ -59,12 +60,13 @@ const TABS: Record<ProjectSettingsTab, { labelKey: string; icon: LucideIcon }> =
   voice: { labelKey: "project_settings_tab_voice", icon: Mic },
   memory: { labelKey: "agent_memory_project_title", icon: Brain },
   agent: { labelKey: "agent_profile_title", icon: Bot },
+  skill: { labelKey: "project_settings_tab_skill", icon: Sparkles },
 };
 
-/** 侧栏分组：「项目」四个表单分页共用一个编辑单元，「Agent」两页各管各的保存。 */
+/** 侧栏分组：「项目」四个表单分页共用一个编辑单元，「Agent」组各页各管各的保存。 */
 const TAB_GROUPS: { id: string; labelKey: string; tabs: ProjectSettingsTab[] }[] = [
   { id: "project", labelKey: "project_settings_group_project", tabs: ["basics", "style", "models", "voice"] },
-  { id: "agent", labelKey: "project_settings_group_agent", tabs: ["memory", "agent"] },
+  { id: "agent", labelKey: "project_settings_group_agent", tabs: ["memory", "agent", "skill"] },
 ];
 
 function parseTab(search: string): ProjectSettingsTab {
@@ -75,6 +77,8 @@ function parseTab(search: string): ProjectSettingsTab {
 interface LoadedSettings {
   source: ProjectSettingsForm;
   title: string;
+  /** 剧本来源；只有 source_import 项目显示「原文改剧本 Skill」编辑器。 */
+  creationMode: string;
   facts: ProjectFacts & { sourceLanguage: string | null };
   globals: GlobalModelDefaults;
   /** 全局「生成有声视频」的生效值，项目跟随全局时据此判定与执行模型的矛盾。未保存过时为 true。 */
@@ -116,6 +120,7 @@ async function loadSettings(projectName: string, signal: AbortSignal): Promise<L
   return {
     source: deriveForm(projectRes.project, projectName, globals, projectRes.asset_fingerprints ?? null),
     title: typeof project.title === "string" ? project.title : "",
+    creationMode: typeof project.creation_mode === "string" ? project.creation_mode : "ai_original",
     facts: {
       contentMode: typeof project.content_mode === "string" ? project.content_mode : "narration",
       generationRoute: normalizeRoute(project.generation_mode),
@@ -205,12 +210,15 @@ function SettingsShell({
   projectName,
   title,
   badges,
+  showSkillTab = true,
   children,
 }: {
   projectName: string;
   /** 项目显示名，加载完成前不显示。 */
   title?: string;
   badges?: Partial<Record<ProjectSettingsTab, ReactNode>>;
+  /** 只有导入原文项目有「原文改剧本 Skill」；其他模式不在侧栏出现。 */
+  showSkillTab?: boolean;
   children: ReactNode;
 }) {
   const { t } = useTranslation(["dashboard", "common"]);
@@ -222,15 +230,17 @@ function SettingsShell({
       TAB_GROUPS.map((group) => ({
         id: group.id,
         label: t(group.labelKey),
-        items: group.tabs.map((id) => ({
-          id,
-          label: t(TABS[id].labelKey),
-          icon: TABS[id].icon,
-          href: projectSettingsPath(projectName, id),
-          badge: badges?.[id],
-        })),
-      })),
-    [t, projectName, badges],
+        items: group.tabs
+          .filter((id) => showSkillTab || id !== "skill")
+          .map((id) => ({
+            id,
+            label: t(TABS[id].labelKey),
+            icon: TABS[id].icon,
+            href: projectSettingsPath(projectName, id),
+            badge: badges?.[id],
+          })),
+      })).filter((group) => group.items.length > 0),
+    [t, projectName, badges, showSkillTab],
   );
 
   return (
@@ -433,6 +443,14 @@ function LoadedProjectSettings({ projectName, loaded }: { projectName: string; l
     case "agent":
       content = <AgentProfileTab projectName={projectName} />;
       break;
+    case "skill":
+      content =
+        loaded.creationMode === "custom" ? (
+          <p className="text-sm text-muted-foreground">{t("project_skills_unavailable")}</p>
+        ) : (
+          <ProjectSkillsTab projectName={projectName} creationMode={loaded.creationMode} />
+        );
+      break;
   }
 
   return (
@@ -440,6 +458,7 @@ function LoadedProjectSettings({ projectName, loaded }: { projectName: string; l
       projectName={projectName}
       title={getProjectDisplayName(loaded.title, t("untitled_project"))}
       badges={badges}
+      showSkillTab={loaded.creationMode !== "custom"}
     >
       {content}
       {isFormTab(tab) && (

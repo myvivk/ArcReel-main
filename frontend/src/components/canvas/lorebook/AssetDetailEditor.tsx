@@ -325,6 +325,7 @@ export function AssetDetailEditor({
                 projectName={projectName}
                 name={name}
                 voiceStyle={value.voiceStyle}
+                profileDescription={value.description}
                 onVoiceStyleChange={(next) => setField("voiceStyle", next)}
                 referenceAudio={character.reference_audio}
                 voiceBinding={voiceBinding}

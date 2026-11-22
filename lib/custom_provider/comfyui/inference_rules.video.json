@@ -10,7 +10,7 @@
         "WanVideoTextEncode"
       ],
       "input_name_class_types": {
-        "prompt": ["TextEncodeQwenImageEdit", "TextEncodeQwenImageEditPlus"]
+        "prompt": ["TextEncodeQwenImageEdit", "TextEncodeQwenImageEditPlus", "MiniMaxH3AudioConditioningT8"]
       },
       "title_keywords": ["positive"]
     },
@@ -111,6 +111,9 @@
     { "class_type": "LoadImageOutput", "input": "image" },
     { "class_type": "ComfyUIDeployExternalImage", "input": "default_value" }
   ],
+  "audio_loaders": [
+    { "class_type": "LoadAudio", "input": "audio" }
+  ],
   "consumer_ports": {
     "start_image": [
       { "input": "start_image" },
@@ -127,7 +130,13 @@
       { "input": "image1" },
       { "input": "image2" },
       { "input": "image3" },
-      { "input_prefix": "ref_images.ref_image_", "class_types": ["MiniMaxH3ReferenceToVideo"] }
+      {
+        "input_prefix": "ref_images.ref_image_",
+        "class_types": ["MiniMaxH3ReferenceToVideo", "MiniMaxH3AudioConditioningT8"]
+      }
+    ],
+    "reference_audios": [
+      { "input_prefix": "ref_audios.ref_audio_" }
     ]
   },
   "sampler_ports": {
@@ -245,6 +254,7 @@
     { "class_type": "MiniMaxH3ImageToVideo", "input": "first_frame" },
     { "class_type": "MiniMaxH3ImageToVideo", "input": "last_frame" },
     { "class_type": "MiniMaxH3ReferenceToVideo", "input_prefix": "ref_images.ref_image_" },
+    { "class_type": "MiniMaxH3AudioConditioningT8", "input_prefix": "ref_images.ref_image_" },
     { "class_type": "Wan22ImageToVideoLatent", "input": "start_image" },
     { "class_type": "WanCameraImageToVideo", "input": "start_image" },
     { "class_type": "WanCameraImageToVideo", "input": "clip_vision_output" },

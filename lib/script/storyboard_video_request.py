@@ -165,10 +165,15 @@ def resolve_storyboard_audio_inputs(
     project: dict[str, Any],
     project_path: Path,
     item: Mapping[str, Any],
-    slots: StoryboardVideoSlots,
+    slots: StoryboardVideoSlots | None,
     voice: VoiceRenderSettings,
 ) -> StoryboardAudioInputs:
-    """Keep utterance first-appearance order and bind only declared grid speakers."""
+    """Keep utterance first-appearance order and bind only declared grid speakers.
+
+    ``slots`` 为本镜已确认 K 帧时，要求逐图绑定音频的 backend 会把说话人挂到声明了该
+    说话人的 K 帧上；``slots`` 为 ``None`` 时没有 per-image 绑定目标，参考音频仍按说话人
+    顺序下发，``<Audio N>`` 只做音色声明。
+    """
     if voice.is_silent or character_voice_binding(project) != "reference_audio":
         return StoryboardAudioInputs()
     audio = resolve_reference_audio_paths(project, project_path)
@@ -182,7 +187,7 @@ def resolve_storyboard_audio_inputs(
     if not speakers:
         return StoryboardAudioInputs()
     targets: tuple[int, ...] | None = None
-    if voice.requires_reference_image:
+    if voice.requires_reference_image and slots is not None:
         assets = item.get("generated_assets")
         grid_binding = assets.get("shot_grid") if isinstance(assets, Mapping) else None
         grid_id = grid_binding.get("grid_id") if isinstance(grid_binding, Mapping) else None

@@ -364,14 +364,21 @@ def build_storyboard_video_artifact_visual_basis(
     *,
     resource_id: str,
     visual_prompt: object,
-    storyboard_image: Path,
+    storyboard_image: Path | None,
     end_frame_image: Path | None,
     aspect_ratio: str,
     frame_evidence: Sequence[Mapping[str, object]] | None = None,
     asset_links: str = "",
     include_reference_assets: bool = False,
+    asset_only: bool = False,
+    reference_keyframes: bool = False,
 ) -> ArtifactBasis:
     """Describe the visual component of one storyboard-driven video.
+
+    ``asset_only`` 为真时 ``storyboard_image`` / ``end_frame_image`` 必须为空，
+    ``frame_evidence`` 记录实际下发的参考帧。``reference_keyframes`` 为真时（kind_version 5）
+    参考帧里除资产图外还含本镜已确认的 K 帧（``grid_cell``）；为假时（kind_version 4）
+    参考帧只含资产图、不发任何分镜/K 帧。
 
     Sound design, dialogue, voice profiles, duration, and execution options are
     intentionally absent. They either belong to later video components or are not
@@ -395,10 +402,29 @@ def build_storyboard_video_artifact_visual_basis(
         }
     else:
         raise ValueError("visual_prompt must be a string or structured object")
+    if asset_only:
+        if storyboard_image is not None or end_frame_image is not None:
+            raise ValueError("asset-only video basis cannot carry a storyboard or end frame")
+        if frame_evidence is None:
+            raise ValueError("asset-only video basis requires its reference asset evidence")
+        inputs: dict[str, object] = {
+            "resource_id": _require_non_empty("resource_id", resource_id),
+            "visual_prompt": projected_prompt,
+            "canvas": {"aspect_ratio": _require_non_empty("aspect_ratio", aspect_ratio)},
+            "frames": [dict(frame) for frame in frame_evidence],
+            "asset_links": asset_links,
+        }
+        return ArtifactBasis.build(
+            "artifact-visual/video-storyboard",
+            kind_version=5 if reference_keyframes else 4,
+            inputs=inputs,
+        )
+    if storyboard_image is None:
+        raise ValueError("storyboard video basis requires the storyboard image")
     frames = [{"role": "storyboard", "sha256": visual_file_digest(storyboard_image)}]
     if end_frame_image is not None:
         frames.append({"role": "end_frame", "sha256": visual_file_digest(end_frame_image)})
-    inputs: dict[str, object] = {
+    inputs = {
         "resource_id": _require_non_empty("resource_id", resource_id),
         "visual_prompt": projected_prompt,
         "canvas": {"aspect_ratio": _require_non_empty("aspect_ratio", aspect_ratio)},

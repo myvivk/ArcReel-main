@@ -41,7 +41,7 @@ skipped                                     （复用旧产物，不在 requeste
   `replan_unit` / `configure_provider` / `confirm_request_duration` / …）
 - `unit_id` 与（若有）`artifact_key`、`artifact_path`
 
-工厂参考素材按镜生成，每镜保留联系表与全部 K 帧关系，审阅确认后才能编写对应视频提示词。
+工厂参考素材按镜生成，每镜保留联系表与全部 K 帧关系，供人工审阅。视频输入固定为资产图 + 已编写的分镜提示词 + 本镜已确认的 K 帧；K 帧缺失或未确认时视频准入拒绝。
 媒体任务的结果不能代替参考素材的确认状态。
 
 **按 `code` 与 `action` 决定下一步，不要解析文本判断能不能重试。**

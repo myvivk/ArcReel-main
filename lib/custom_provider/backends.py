@@ -18,6 +18,7 @@ from lib.backends.audio_backends.base import (
     AudioCapability,
     AudioSynthesisRequest,
     AudioSynthesisResult,
+    VoiceMode,
     VoiceOption,
 )
 from lib.backends.image_backends.base import (
@@ -101,6 +102,11 @@ class CustomAudioBackend:
     @property
     def capabilities(self) -> set[AudioCapability]:
         return self._delegate.capabilities
+
+    @property
+    def voice_mode(self) -> VoiceMode:
+        """转发被包装 backend 的音色语义；未声明按预设 id 处理。"""
+        return getattr(self._delegate, "voice_mode", VoiceMode.PRESET)
 
     def list_voices(self) -> list[VoiceOption]:
         return self._delegate.list_voices()

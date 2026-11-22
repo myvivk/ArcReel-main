@@ -26,7 +26,12 @@ from arcreel_market_core.auth_section import declares_credentials, render_auth
 from lib.custom_provider.comfyui.comfyui_backend import ComfyuiVideoBackend
 from lib.custom_provider.comfyui.comfyui_client import client_id_for, normalize_comfyui_base_url
 from lib.custom_provider.comfyui.comfyui_image_backend import ComfyuiImageBackend
-from lib.custom_provider.comfyui.request_builder import BuiltWorkflow, MediaInputs, build_workflow
+from lib.custom_provider.comfyui.request_builder import (
+    BuiltWorkflow,
+    MediaInputs,
+    build_workflow,
+    reference_audio_targets,
+)
 from lib.custom_provider.runninghub.backend import RunningHubImageBackend, RunningHubVideoBackend
 from lib.custom_provider.runninghub.node_info import build_node_info_list
 
@@ -315,10 +320,17 @@ def _preview_media(
         references = tuple(_summary("reference_images", item.content) for item in uploaded[:slots])
     else:
         references = tuple(_placeholder("reference_images") for _ in range(slots)) if placeholder_missing else ()
+    uploaded_audio = assets.items("reference_audio_files") if assets else []
+    audio_slots = len(reference_audio_targets(definition))
+    if uploaded_audio:
+        audios = tuple(_summary("reference_audio_files", item.content) for item in uploaded_audio[:audio_slots])
+    else:
+        audios = tuple(_placeholder("reference_audio_files") for _ in range(audio_slots)) if placeholder_missing else ()
     return MediaInputs(
         start_image=_single_media(assets, bindings, "start_image", placeholder_missing=placeholder_missing),
         end_image=_single_media(assets, bindings, "end_image", placeholder_missing=placeholder_missing),
         reference_images=references,
+        reference_audios=audios,
     )
 
 

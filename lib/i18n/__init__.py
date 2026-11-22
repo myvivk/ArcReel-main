@@ -91,6 +91,7 @@ def _(key: str, locale: str = DEFAULT_LOCALE, **kwargs: Any) -> str:
 #: 生成输入缺口里「语义未就绪」一类：文案只点名目标自身，参数名各不相同。
 _GENERATION_INPUT_SUBJECT_PARAMS: dict[str, str] = {
     "script_prompt_pending": "segment_id",
+    "script_prompt_invalid": "segment_id",
     "asset_description_required": "name",
     "derivative_description_required": "name",
     "derivative_owner_sheet_missing": "name",

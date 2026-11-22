@@ -184,12 +184,14 @@ async def build_contact_sheets(
     frames: int,
     frame_times: Sequence[float] | None = None,
     signals: VideoSignals | None = None,
+    sample_range: tuple[float, float] | None = None,
 ) -> tuple[ContactSheet, ...]:
     """为一个视频版本抽约 ``frames`` 帧，按顺序拼成一张或几张联系表。
 
     抽帧按 :func:`lib.video_review.sampling.plan_frame_indices` 计划：有 ``signals`` 时每个镜头至少一帧、
     信号两侧加密，镜头数超过 ``frames`` 时总帧数提到镜头数（不超过 :data:`MAX_SHOT_FRAMES`）；
     视频帧数更少时全取。``frame_times`` 缺省时现场探测。
+    ``sample_range`` 限定只读抽样区间并保留区间内首末帧，标注仍使用源视频时间。
 
     Raises:
         FfmpegUnavailableError: 随包 ffmpeg 不可用。
@@ -197,7 +199,19 @@ async def build_contact_sheets(
         ContactSheetError: 抽帧失败或超时。
     """
     times = frame_times if frame_times is not None else await probe_video_frame_times(video_path)
-    indices = plan_frame_indices(times, signals, frames, max_count=MAX_SHOT_FRAMES)
+    if sample_range is None:
+        indices = plan_frame_indices(times, signals, frames, max_count=MAX_SHOT_FRAMES)
+    else:
+        start, end = sample_range
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+            raise ValueError("sample_range must be a finite, nonnegative, increasing time range")
+        available = [index for index, time in enumerate(times) if start <= time < end]
+        if not available:
+            raise ContactSheetError(f"抽帧范围没有视频帧：{video_path.name}")
+        selected = plan_frame_indices(
+            [times[index] for index in available], None, frames, max_count=MAX_SHOT_FRAMES - 2
+        )
+        indices = sorted({available[0], available[-1], *(available[index] for index in selected)})
     images = await _extract_frames(video_path, indices)
     chunks = [
         (

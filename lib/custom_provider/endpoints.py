@@ -65,6 +65,7 @@ from lib.custom_provider.comfyui.failures import ComfyuiError
 from lib.custom_provider.declarative_backend import DeclarativeVideoBackend, request_urls
 from lib.custom_provider.declarative_image_backend import DeclarativeImageBackend, image_capabilities_from_definition
 from lib.custom_provider.discovery_formats import is_runninghub_protocol
+from lib.custom_provider.runninghub.audio_backend import RunningHubAudioBackend
 from lib.custom_provider.runninghub.backend import RunningHubImageBackend, RunningHubVideoBackend
 from lib.custom_provider.runninghub.failures import AUTH_FAILED, RunningHubError
 
@@ -687,7 +688,7 @@ def declarative_endpoint_spec(
 
 def _build_comfyui_runtime(
     definition: Mapping[str, Any],
-) -> Callable[[CustomProvider, str], CustomImageBackend | CustomVideoBackend]:
+) -> Callable[[CustomProvider, str], CustomImageBackend | CustomVideoBackend | CustomAudioBackend]:
     """ComfyUI 端点的 backend 构造闭包，按定义声明的 ``media_type`` 分叉。
 
     两种 kind 的同一件事：一份 workflow 产图还是产视频只有定义自己知道（键前缀推不出来），而两条
@@ -705,15 +706,30 @@ def _build_comfyui_runtime(
     （``docs/adr/0081``），图像能力只从绑定表推导，没有可叠加的第二个来源。
     """
 
-    def build(provider: CustomProvider, model_id: str) -> CustomImageBackend | CustomVideoBackend:
+    def build(provider: CustomProvider, model_id: str) -> CustomImageBackend | CustomVideoBackend | CustomAudioBackend:
         media_type = str(definition.get("media_type"))
-        if media_type not in ("image", "video"):
+        if media_type not in ("image", "video", "audio"):
             raise ComfyuiError("provider_unsupported_media", provider_id=provider.provider_id, media_type=media_type)
         if not provider.base_url:
             raise ValueError("ComfyUI 调用端点需要 base_url")
         runninghub = is_runninghub_protocol(provider.discovery_format)
         if runninghub and not provider.api_key:
             raise RunningHubError(AUTH_FAILED)
+        if media_type == "audio":
+            # 音频 workflow 目前只接 RunningHub 云端；本地 ComfyUI 的音频传输（/prompt + history 取件）
+            # 尚未实现，按「这个供应商给不出这一类生成」结构化失败，而不是悄悄回落到视频。
+            if not runninghub:
+                raise ComfyuiError(
+                    "provider_unsupported_media", provider_id=provider.provider_id, media_type=media_type
+                )
+            audio_delegate = RunningHubAudioBackend(
+                provider_id=provider.provider_id,
+                model=model_id,
+                base_url=provider.base_url,
+                api_key=provider.api_key,
+                definition=definition,
+            )
+            return CustomAudioBackend(provider_id=provider.provider_id, delegate=audio_delegate, model=model_id)
         if runninghub:
             if media_type == "image":
                 image_delegate = RunningHubImageBackend(
@@ -768,8 +784,10 @@ def comfyui_endpoint_spec(key: str, definition: Mapping[str, Any]) -> EndpointSp
     """
     media_type = definition_media_type(definition)
     is_video = media_type == "video"
+    is_image = media_type == "image"
     # 生成前的能力闸门读的是 backend 那一份、不是这里投影出来的 caps，两处各写一份就会在闸门上
-    # 打架，故两种媒体类型的能力都借 backend 模块的装箱函数算。
+    # 打架，故两种媒体类型的能力都借 backend 模块的装箱函数算。音频端点没有 spec 级能力声明：
+    # 音色目录与能力都由 backend 自己回答。
     caps = binding_video_capabilities(definition) if is_video else None
     spec = EndpointSpec(
         key=key,
@@ -784,7 +802,7 @@ def comfyui_endpoint_spec(key: str, definition: Mapping[str, Any]) -> EndpointSp
         request_method="POST",
         request_path_template="/task/openapi/create" if definition.get("workflow_id") else "/prompt",
         build_backend=_build_comfyui_runtime(definition),
-        image_capabilities=None if is_video else binding_image_capabilities(definition),
+        image_capabilities=binding_image_capabilities(definition) if is_image else None,
         video_caps_for_model=(lambda _model_id: caps) if caps is not None else None,
         # 两个运输位与声明式端点同处理：从 caps 反推，而不是各写一份判据。
         end_image_capable=caps.last_frame if caps is not None else False,

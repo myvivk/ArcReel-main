@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import type {
+  ComfyuiBindingKey,
   ComfyuiEndpointDefinition,
   ComfyuiMediaType,
   CustomProviderInfo,
@@ -25,10 +26,11 @@ import { TRIAL_RUN_STAGES } from "@/types";
 import { RequestPreview, TestCard, TestField, TestSelect } from "./endpoint-test-primitives";
 import { useTrialRun } from "./use-trial-run";
 
-/** 两种媒体类型各自的分辨率档，与服务端 `packages/arcreel-market-core/src/arcreel_market_core/aspect_size.py` 的短边表同名同序。 */
+/** 三种媒体类型各自的分辨率档，与服务端 `packages/arcreel-market-core/src/arcreel_market_core/aspect_size.py` 的短边表同名同序；音频端点不显示这一节。 */
 const RESOLUTION_TIERS: Record<ComfyuiMediaType, readonly string[]> = {
   video: ["480p", "720p", "1080p", "4K"],
   image: ["512px", "1K", "2K", "4K"],
+  audio: [],
 };
 
 /** 项目的画幅比例只有竖屏与横屏两档，测试参数照它给。 */
@@ -40,10 +42,15 @@ const NATIVE_RESOLUTION = "native";
 /** 时长输入清空时按这个秒数发出，占位符把它写在空输入框里。 */
 const DEFAULT_DURATION_SECONDS = 5;
 
-/** 能从节点绑定推出素材格子的三个语义键，按渲染次序。 */
-const ASSET_KEYS = ["start_image", "end_image", "reference_images"] as const;
+/** 能从节点绑定推出素材格子的语义键、对应的上传字段名与文件约束，按渲染次序。 */
+const ASSET_KEYS = [
+  { key: "start_image", source: "start_image", accept: "image/*", multiple: false },
+  { key: "end_image", source: "end_image", accept: "image/*", multiple: false },
+  { key: "reference_images", source: "reference_images", accept: "image/*", multiple: true },
+  { key: "reference_audios", source: "reference_audio_files", accept: "audio/*", multiple: true },
+] as const satisfies readonly { key: ComfyuiBindingKey; source: string; accept: string; multiple: boolean }[];
 
-type ComfyuiAssetKey = (typeof ASSET_KEYS)[number];
+type ComfyuiAssetSource = (typeof ASSET_KEYS)[number]["source"];
 
 /** 四段各自打给 ComfyUI 的那条路由，测试连接的状态点上原样标出。 */
 const STAGE_ROUTES: Record<TrialRunStage, string | null> = {
@@ -98,7 +105,7 @@ export function ComfyuiEndpointTestSection({ definition, providers, blocked }: C
   const [aspectRatio, setAspectRatio] = useState<string>(ASPECT_RATIOS[0]);
   const [resolution, setResolution] = useState(NATIVE_RESOLUTION);
   const [durationSeconds, setDurationSeconds] = useState<number | null>(DEFAULT_DURATION_SECONDS);
-  const [assetFiles, setAssetFiles] = useState<Partial<Record<ComfyuiAssetKey, File[]>>>({});
+  const [assetFiles, setAssetFiles] = useState<Partial<Record<ComfyuiAssetSource, File[]>>>({});
 
   const [credSource, setCredSource] = useState<"provider" | "inline">(
     providers.length > 0 ? "provider" : "inline",
@@ -122,17 +129,17 @@ export function ComfyuiEndpointTestSection({ definition, providers, blocked }: C
   // workflow 收不收这种素材。参考图给几个格子，少传就是在演示改图。
   const assetSlots = useMemo(
     () =>
-      ASSET_KEYS.flatMap((key) => {
-        const slots = definition.bindings[key]?.length ?? 0;
-        return slots > 0 ? [{ key, slots }] : [];
+      ASSET_KEYS.flatMap((entry) => {
+        const slots = definition.bindings[entry.key]?.length ?? 0;
+        return slots > 0 ? [{ ...entry, slots }] : [];
       }),
     [definition.bindings],
   );
 
   const assets = useMemo(() => {
     const picked: EndpointTestAssets = {};
-    for (const { key } of assetSlots) {
-      if (assetFiles[key]?.length) picked[key] = assetFiles[key];
+    for (const { source } of assetSlots) {
+      if (assetFiles[source]?.length) picked[source] = assetFiles[source];
     }
     return picked;
   }, [assetFiles, assetSlots]);
@@ -236,16 +243,16 @@ export function ComfyuiEndpointTestSection({ definition, providers, blocked }: C
             />
           </TestField>
         )}
-        {assetSlots.map(({ key, slots }) => {
-          const id = `${idBase}-asset-${key}`;
+        {assetSlots.map(({ key, source, accept, multiple, slots }) => {
+          const id = `${idBase}-asset-${source}`;
           return (
             <TestField
-              key={key}
+              key={source}
               htmlFor={id}
               label={
                 <>
                   {t(`ce_cf_key_${key}`)}
-                  {key === "reference_images" && (
+                  {multiple && (
                     <span className="font-normal text-muted-foreground">{t("ce_cf_test_slots", { n: slots })}</span>
                   )}
                 </>
@@ -254,11 +261,11 @@ export function ComfyuiEndpointTestSection({ definition, providers, blocked }: C
               <Input
                 id={id}
                 type="file"
-                accept="image/*"
-                multiple={key === "reference_images"}
+                accept={accept}
+                multiple={multiple}
                 onChange={(e) => {
                   const files = Array.from(e.target.files ?? []);
-                  setAssetFiles((current) => ({ ...current, [key]: files }));
+                  setAssetFiles((current) => ({ ...current, [source]: files }));
                 }}
               />
             </TestField>

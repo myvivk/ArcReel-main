@@ -68,6 +68,11 @@ class ShotGrid:
     image_basis: dict[str, object] | None = None
     #: 生图时冻结的项目画布比例（16:9 或 9:16），供确认切分按该比例 center-crop 对齐单格。
     video_aspect_ratio: str | None = None
+    #: 出图时解析出的目标视频模型 ``provider/model``；参考图名额与帧语义随它变化，
+    #: 切换模型后据此判断这份 K 帧是否仍按当前模型生成。
+    video_backend: str | None = None
+    #: 出图时实际使用的参考素材写作 skill 相对路径；切换模型后据此判断规则是否已变。
+    reference_skill: str | None = None
     confirmed_at: str | None = None
 
     @property
@@ -95,6 +100,8 @@ class ShotGrid:
             "task_id": self.task_id,
             "image_basis": self.image_basis,
             "video_aspect_ratio": self.video_aspect_ratio,
+            "video_backend": self.video_backend,
+            "reference_skill": self.reference_skill,
             "confirmed_at": self.confirmed_at,
         }
 
@@ -118,6 +125,8 @@ class ShotGrid:
             task_id=data.get("task_id"),
             image_basis=data.get("image_basis"),
             video_aspect_ratio=data.get("video_aspect_ratio"),
+            video_backend=data.get("video_backend"),
+            reference_skill=data.get("reference_skill"),
             confirmed_at=data.get("confirmed_at"),
         )
 

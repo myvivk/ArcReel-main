@@ -53,6 +53,7 @@ from lib.prompts.prompt_builders import (
     build_scene_prompt,
     render_storyboard_image_prompt,
 )
+from lib.prompts.prompt_utils import custom_storyboard_image_prompt
 from lib.prompts.reference_image_numbering import (
     PREVIOUS_STORYBOARD_ROLE,
     STYLE_REFERENCE_ROLE,
@@ -350,7 +351,8 @@ def storyboard_image_input(
 
     catalog = build_reference_catalog(project)
     assembly = _Assembly(observation)
-    image_prompt = item.get("image_prompt")
+    # 自定义创作的单帧画面提示词只用于分镜图；视频仍用完整的多段 image_prompt。
+    image_prompt = custom_storyboard_image_prompt(project, item)
     if image_prompt is None:
         assembly.gap(InputGap(PROMPT_PENDING_CODE, name=resource_id))
 

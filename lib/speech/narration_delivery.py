@@ -20,7 +20,7 @@ from lib.artifacts.artifact_manifest import (
 )
 from lib.project.resource_paths import resource_relative_path
 from lib.speech.narration_config import POST_PRODUCTION, USE_TTS, NarrationDelivery, TtsSynthesisSettings
-from lib.speech.speech_composition import SpeechMode, SpeechOwner, SpeechPreparation
+from lib.speech.speech_composition import SpeechOwner, SpeechPreparation
 
 
 class TtsSettingsResolver(Protocol):
@@ -52,8 +52,6 @@ def build_narration_audio_basis(
 
     if preparation.problems:
         raise ValueError("cannot build narration audio basis from blocked speech preparation")
-    if preparation.mode is not SpeechMode.NARRATOR_VOICEOVER:
-        raise ValueError("narration audio basis requires narrator voiceover")
     text = canonical_narration_text(preparation)
     if not text:
         raise ValueError("narration audio basis requires non-empty narrator text")

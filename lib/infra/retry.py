@@ -79,9 +79,21 @@ class SystemClock:
         await asyncio.sleep(delay)
 
 
-def _should_retry(exc: Exception, retryable_errors: tuple[type[Exception], ...]) -> bool:
-    """判断异常是否应当重试。"""
+def _should_retry(
+    exc: Exception,
+    retryable_errors: tuple[type[Exception], ...],
+    non_retryable_errors: tuple[type[Exception], ...] = (),
+) -> bool:
+    """判断异常是否应当重试。
+
+    ``non_retryable_errors`` 先于字符串模式匹配判定：超时这类「明知对端不响应」的异常
+    消息里常带 ``timed out``，会被 :data:`RETRYABLE_STATUS_PATTERNS` 抓成瞬态错误，
+    于是用 429 的处理方式重试一个已经失去连接的对端，把一次失败放大成数倍等待。
+    """
+
     if isinstance(exc, NonRetryableError):
+        return False
+    if non_retryable_errors and isinstance(exc, non_retryable_errors):
         return False
     if isinstance(exc, retryable_errors):
         return True
@@ -96,6 +108,7 @@ def with_retry_async(
     retry_if: Callable[[Exception], bool] | None = None,
     clock: AsyncClock | None = None,
     jitter: Callable[[float, float], float] | None = None,
+    non_retryable_errors: tuple[type[Exception], ...] = (),
 ):
     """异步函数重试装饰器兼容壳，等待逻辑委托给 ``retry_async``。
 
@@ -106,7 +119,11 @@ def with_retry_async(
     允许调用方精确控制哪些异常应当重试（如仅重试特定 HTTP 状态码）。
     """
 
-    predicate = retry_if if retry_if is not None else lambda e: _should_retry(e, retryable_errors)
+    predicate = (
+        retry_if
+        if retry_if is not None
+        else lambda e: _should_retry(e, retryable_errors, non_retryable_errors)
+    )
 
     def decorator(func):
         @functools.wraps(func)
@@ -136,10 +153,15 @@ async def retry_async[T](
     retry_if: Callable[[Exception], bool] | None = None,
     clock: AsyncClock | None = None,
     jitter: Callable[[float, float], float] | None = None,
+    non_retryable_errors: tuple[type[Exception], ...] = (),
 ) -> T:
     """执行可重试异步操作，允许显式注入时钟与随机抖动。"""
     active_clock = clock if clock is not None else SystemClock()
-    predicate = retry_if if retry_if is not None else lambda e: _should_retry(e, retryable_errors)
+    predicate = (
+        retry_if
+        if retry_if is not None
+        else lambda e: _should_retry(e, retryable_errors, non_retryable_errors)
+    )
 
     for attempt in range(max_attempts):
         try:

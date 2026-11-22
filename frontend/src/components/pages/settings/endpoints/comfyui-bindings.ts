@@ -1,6 +1,7 @@
 import {
+  COMFYUI_AUDIO_BINDING_KEYS,
   COMFYUI_IMAGE_BINDING_KEYS,
-  COMFYUI_REQUIRED_BINDING_KEYS,
+  COMFYUI_REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE,
   COMFYUI_VIDEO_BINDING_KEYS,
   type ComfyuiBindingCandidate,
   type ComfyuiBindingKey,
@@ -18,13 +19,16 @@ import {
 // 节点绑定，并算出保存门控的原因。校验的唯一职责在服务端，这里只复现它会拒绝的那几条硬闸门，
 // 让用户在点保存之前就看到原因。
 
-/** 语义键顺序即绑定表的行顺序；图像端点没有首尾帧与时间轴那四个。 */
+/** 语义键顺序即绑定表的行顺序；图像与音频端点各用自己那一份键名录。 */
 export function bindingKeysFor(mediaType: ComfyuiMediaType): readonly ComfyuiBindingKey[] {
-  return mediaType === "image" ? COMFYUI_IMAGE_BINDING_KEYS : COMFYUI_VIDEO_BINDING_KEYS;
+  if (mediaType === "image") return COMFYUI_IMAGE_BINDING_KEYS;
+  if (mediaType === "audio") return COMFYUI_AUDIO_BINDING_KEYS;
+  return COMFYUI_VIDEO_BINDING_KEYS;
 }
 
-export function isRequiredBindingKey(key: ComfyuiBindingKey): boolean {
-  return COMFYUI_REQUIRED_BINDING_KEYS.includes(key);
+export function isRequiredBindingKey(key: ComfyuiBindingKey, mediaType: ComfyuiMediaType = "video"): boolean {
+  const required: readonly ComfyuiBindingKey[] = COMFYUI_REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE[mediaType];
+  return required.includes(key);
 }
 
 /** 参考图是一条有序列表：列表次序即参考图序号，勾选与取消都要按次序重排。 */
@@ -34,12 +38,15 @@ export function isListBindingKey(key: ComfyuiBindingKey): boolean {
 
 /**
  * 这些键可以有多个落点，且次序不带含义：一份 workflow 里两路消费者各有自己的宽高，帧数同理；
- * `fps` 允许多个只读落点（校验只禁止它们的值互相冲突）。构造层写宽高帧数时逐个写、读帧率时逐个
- * 读，因此编辑器里点中一个候选只能增删这一条，不能把同键的其余落点顶掉——顶掉之后那几路分支
- * 就再也收不到尺寸与帧数了。
+ * `fps` 允许多个只读落点（校验只禁止它们的值互相冲突）。参考音频的槽位序号由 workflow 里
+ * `ref_audios.ref_audio_N` 的连线决定，列表次序同样不承载语义。构造层写宽高帧数时逐个写、读帧率
+ * 时逐个读、写参考音频时按槽位排序，因此编辑器里点中一个候选只能增删这一条，不能把同键的其余
+ * 落点顶掉——顶掉之后那几路分支就再也收不到尺寸、帧数或音频了。
  */
 export function isMultiTargetBindingKey(key: ComfyuiBindingKey): boolean {
-  return key === "width" || key === "height" || key === "frames" || key === "fps";
+  return (
+    key === "width" || key === "height" || key === "frames" || key === "fps" || key === "reference_audios"
+  );
 }
 
 /** 无序多落点键的勾选与取消：在场即移除，不在场即追加，其余落点原样留着。 */
@@ -265,15 +272,16 @@ export function rowStatus(
   key: ComfyuiBindingKey,
   state: ComfyuiBindingState | undefined,
   targets: ComfyuiBindingTarget[] | undefined,
-  options: { touched: boolean; candidates: ComfyuiBindingCandidate[] },
+  options: { mediaType?: ComfyuiMediaType; touched: boolean; candidates: ComfyuiBindingCandidate[] },
 ): ComfyuiRowStatus {
+  const mediaType = options.mediaType ?? "video";
   if (targets !== undefined && targets.length === 0) {
-    return isRequiredBindingKey(key) ? "required_unbound" : "unsupported";
+    return isRequiredBindingKey(key, mediaType) ? "required_unbound" : "unsupported";
   }
   if (targets === undefined) {
     // 并列候选优先于「必填未绑定」：有候选摆在那里时，该做的事是选一个，不是从头找。
     if (state === "ambiguous" || state === "needs_confirmation") return "ambiguous";
-    return isRequiredBindingKey(key) ? "required_unbound" : "not_found";
+    return isRequiredBindingKey(key, mediaType) ? "required_unbound" : "not_found";
   }
   if (options.touched) return "manual";
   const origins = boundOrigins(options.candidates, targets);
@@ -347,7 +355,7 @@ export function saveBlockers(
   if (name === "" || name === placeholderName) blockers.push({ code: "placeholder_name" });
   for (const key of bindingKeysFor(definition.media_type)) {
     const targets = bindings[key];
-    if (isRequiredBindingKey(key) && (targets === undefined || targets.length === 0)) {
+    if (isRequiredBindingKey(key, definition.media_type) && (targets === undefined || targets.length === 0)) {
       blockers.push({ code: "required_unbound", key });
       continue;
     }

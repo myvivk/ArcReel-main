@@ -48,8 +48,13 @@ def freeze_video_speech_facts(
     characters: object,
     include_voice_styles: bool,
     reference_audio_paths: Mapping[str, Path] | None = None,
+    include_narration: bool = False,
 ) -> FrozenVideoSpeechFacts:
-    """Freeze route-independent character speech evidence for a paid video request."""
+    """Freeze route-independent speech evidence for a paid video request.
+
+    ``include_narration`` 与提示词渲染的同一开关同源：旁白进了请求，就也必须进声音依据，
+    否则改旁白文字不会让已付费的视频判过期。
+    """
 
     speakers = (
         tuple(
@@ -70,6 +75,7 @@ def freeze_video_speech_facts(
             voice_style_speakers=speakers,
             reference_audio_paths=reference_audio_paths,
         ),
+        include_narration=include_narration,
     )
     return FrozenVideoSpeechFacts(
         basis=basis,

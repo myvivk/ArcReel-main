@@ -29,7 +29,8 @@ NegativeMode = Literal["avoid_line", "sentence", "none"]
 DialogueMode = Literal["block", "inline", "quote", "h3"]
 #: 台词在正文里的位置：``none`` 整段附在正文后；``shot`` 按 utterance 的时间锚点内联进对应分镜段。
 DialogueAnchor = Literal["none", "shot"]
-#: 参考图编号写法：中文「图N」/ MiniMax H3 本地权重的 ``<Picture N>``。
+#: 参考图编号写法：中文「图N」/ MiniMax H3 本地权重的 Ref2VA 标签（``<Subject N>`` /
+#: ``<Picture N>`` / ``<Audio N>``）。
 ReferenceStyle = Literal["figure", "pictures"]
 #: 首尾帧与参考图能否同请求。
 FrameWithReference = Literal["allow", "reject", "shared_slot", "unknown"]
@@ -90,7 +91,7 @@ class ReferenceSpec:
     frame_plus_reference: FrameWithReference = "unknown"
     numbering: NumberingMode = "inline"
     declare: DeclareMode = "line"
-    #: 编号记号：``figure`` 写「图N」（中文模型），``pictures`` 写 ``<Picture N>``（H3 本地权重）。
+    #: 编号记号：``figure`` 写「图N」（中文模型），``pictures`` 写 H3 Ref2VA 标签（本地权重）。
     style: ReferenceStyle = "figure"
 
 
@@ -109,10 +110,18 @@ class VideoPromptSpec:
     reference: ReferenceSpec = field(default_factory=ReferenceSpec)
     #: 注入写作侧 prompt 的方言要点（措辞），空串表示没有额外要点。
     writing_guide: str = ""
+    #: 写作阶段正文语言；空串沿用项目 ``source_language``。``en`` 表示该模型要求
+    #: 用英文写 action（目前没有模型启用），台词仍由 utterances 注入。
+    authoring_language: str = ""
+    #: 写作阶段额外要求（注入「目标视频模型」块），空串表示没有。
+    authoring_guide: str = ""
     #: 无台词时追加的一段声轨声明（空串表示不追加）。只在该分镜没有任何台词时写入。
     silent_clause: str = ""
     #: 是否把资产描述块（``Asset references``）拼进正文。本地权重端不认这段，置 False。
     include_asset_links: bool = True
+    #: 参考音频编号与请求顺序的关系：``request`` 表示 ``<Audio N>`` 与下发顺序一一对应；
+    #: ``reverse`` 表示工作流实际按反序取用，渲染时把说话人映射反过来，请求顺序不变。
+    audio_reference_order: Literal["request", "reverse"] = "request"
 
     @property
     def is_generic(self) -> bool:

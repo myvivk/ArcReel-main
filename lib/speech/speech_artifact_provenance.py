@@ -179,12 +179,17 @@ def build_video_speech_basis(
     preparation: SpeechPreparation,
     *,
     voices: Sequence[CharacterVoiceEvidence] = (),
+    include_narration: bool = False,
 ) -> ArtifactBasis:
     """Describe the speech facts carried by a provider video audio track.
 
-    Narrator text belongs to the independent TTS/post-production paths and is
-    intentionally omitted. Character speech includes only effective profiles for
-    speakers that occur in this unit, keeping unrelated character edits local.
+    ``include_narration`` 为真时旁白（画外音 / 说书原文 / 口播）也由视频模型念出，因而同样
+    进入本依据：改一个字的旁白要让已有视频判过期。为假时旁白由独立 TTS 或后期配音交付，
+    视频声音依据只算角色台词，画外音文字变化不该让视频过期（v1 形态）。
+
+    带旁白的依据用 kind_version 2：``utterances`` 允许 ``speaker`` 为 null 的旁白条目，``voices``
+    只对应角色说话人。不带旁白的角色台词依据仍写 v1，与存量记录逐字同形，避免整库视频因这次
+    行为变更一次性判过期。
     """
 
     mode = _require_prepared_speech(preparation)
@@ -194,19 +199,27 @@ def build_video_speech_basis(
             raise ValueError(f"duplicate voice evidence for speaker: {voice.speaker!r}")
         profiles[voice.speaker] = voice
 
-    if mode is not SpeechMode.CHARACTER_SPEECH:
+    narrator_texts: list[str] = []
+    if include_narration:
+        for utterance in preparation.utterances:
+            if utterance.owner is not SpeechOwner.NARRATOR:
+                continue
+            text = _canonical_text(utterance.text)
+            if not text:
+                raise ValueError("narrator speech basis requires non-empty text")
+            narrator_texts.append(text)
+
+    if mode is not SpeechMode.CHARACTER_SPEECH and not narrator_texts:
         return ArtifactBasis.build(
             "artifact-speech/video",
             kind_version=1,
             inputs={"mode": mode.value},
         )
 
-    utterances: list[dict[str, str]] = []
+    utterances: list[dict[str, object]] = []
     speaker_order: list[str] = []
     for utterance in preparation.utterances:
         if utterance.owner is not SpeechOwner.CHARACTER:
-            # 后期配音项目允许同一分镜台词 + 画外音并存；画外音不进视频原生音轨，
-            # 视频声音依据只算角色台词（画外音文字变化也不该让视频过期）。
             continue
         speaker = asset_name_comparison_key(utterance.speaker or "")
         text = _canonical_text(utterance.text)
@@ -215,10 +228,13 @@ def build_video_speech_basis(
         utterances.append({"speaker": speaker, "text": text})
         if speaker not in speaker_order:
             speaker_order.append(speaker)
+    if narrator_texts:
+        # 旁白没有画面里的说话人：``speaker: null`` 是它与角色台词的区别。
+        utterances.extend({"speaker": None, "text": text} for text in narrator_texts)
 
     return ArtifactBasis.build(
         "artifact-speech/video",
-        kind_version=1,
+        kind_version=2 if narrator_texts else 1,
         inputs={
             "mode": mode.value,
             "utterances": utterances,
@@ -234,6 +250,24 @@ def build_video_speech_basis(
             ],
         },
     )
+
+
+def speech_basis_carries_narration(basis: ArtifactBasis) -> bool:
+    """这份视频声音依据是否把旁白一起交给了视频模型（据此判旁白是否还需独立交付）。
+
+    只认 kind_version 2 里 ``speaker`` 为 null 的条目：v1 依据（角色台词或旁白另走 TTS）
+    的旁白不在视频原生音轨里，读作「没有」。
+    """
+
+    if basis.kind != "artifact-speech/video" or basis.kind_version < 2:
+        return False
+    inputs = basis.to_evidence_dict().get("inputs")
+    if not isinstance(inputs, Mapping):
+        return False
+    utterances = inputs.get("utterances")
+    if not isinstance(utterances, list):
+        return False
+    return any(isinstance(entry, Mapping) and entry.get("speaker") is None for entry in utterances)
 
 
 def build_video_duration_basis(request_duration_seconds: int) -> ArtifactBasis:
@@ -262,7 +296,9 @@ def build_mechanical_subtitle_basis(
     mode = _require_prepared_speech(preparation)
     normalized_variant = _variant(variant)
 
-    narrator_uses_tts = mode is SpeechMode.NARRATOR_VOICEOVER and normalized_variant == USE_TTS
+    # 旁白用不用 TTS 音轨作边界，看的是「有没有旁白文本」，不是整段的发声归属：台词 + 画外音
+    # 并存的单元里旁白照样由 TTS 交付。
+    narrator_uses_tts = preparation.has_narrator and normalized_variant == USE_TTS
     if narrator_uses_tts and narration_audio is None:
         raise ValueError("use_tts narrator subtitle basis requires narration audio")
     boundary = narration_audio if narrator_uses_tts else video
@@ -414,4 +450,5 @@ __all__ = [
     "media_content_digest",
     "project_character_voice_evidence",
     "project_subtitle_utterances",
+    "speech_basis_carries_narration",
 ]

@@ -14,6 +14,7 @@ MESSAGES = {
     "shot_grid_scene_not_sequence": "Rewrite the storyboard prompt as a shot sequence: [Shot N | shot size] description, one shot per cell.",
     "shot_grid_author_failed": "AI failed to draft the shot prompts. Retry later or write them manually.",
     "shot_grid_generation_failed": "The reference material task stopped. Generate it again.",
+    "shot_grid_reference_budget_exceeded": "Reference materials exceed the target video model's reference-image limit. Reduce the grid size, remove assets from this shot, or switch models.",
     "prompt_authoring_storyboard_missing": "This episode has no shots yet. Generate an AI storyboard from its Markdown source or create shots manually.",
     "story_plan_conflict": "Story planning changed elsewhere. Reload before saving.",
     "story_plan_invalid": "A record is incomplete or its references no longer exist. Check its episode, characters and content.",
@@ -71,8 +72,11 @@ MESSAGES = {
     "reference_prompt_preview_missing": "This unit has no body text yet",
     "prompt_preview_missing": "This shot has no prompt written yet",
     "prompt_preview_invalid": "The prompt cannot be rendered: check its format",
+    "prompt_preview_dialogue_timing": "The prompt is available, but speech timing must be fixed before generation: {reason}",
+    "prompt_preview_storyboard_unconfirmed": "This shot's reference materials are unconfirmed or were invalidated by a re-split. Regenerate and confirm them before generating video",
     "prompt_preview_pending": "This shot's prompt is pending: let the Agent write it, or fill it in the editor",
     "script_prompt_pending": "The prompt of shot '{segment_id}' is pending; let the Agent write it or fill it in before generating",
+    "script_prompt_invalid": "Shot '{segment_id}' cannot be generated yet: {reason}",
     "script_conversion_conflict": "The formal script was changed by another writer during conversion; nothing was overwritten. Refresh and retry",
     "scene_not_found": "Scene '{id}' does not exist",
     "segment_not_found": "Segment '{id}' does not exist",
@@ -144,7 +148,7 @@ MESSAGES = {
     "prompt_must_be_string_or_object": "prompt must be a string or an object",
     "prompt_text_empty": "prompt must not be empty",
     "storyboard_task_submitted": "Storyboard generation task for '{segment_id}' submitted",
-    "generate_storyboard_first": "Please generate storyboard scene_{segment_id}.png first",
+    "generate_storyboard_first": "Generate and confirm the reference-material K frames for {segment_id} first",
     "video_route_is_reference_video": "This project uses Reference-to-video mode, which has no storyboard-to-video step; generate by video unit in the reference video editor",
     "invalid_storyboard_image_path": "Segment '{segment_id}' has an invalid storyboard image reference; please regenerate the storyboard",
     "invalid_end_frame_image_path": "Segment '{segment_id}' has an invalid end-frame image reference; please capture the end frame again",
@@ -296,6 +300,12 @@ MESSAGES = {
     "prompt_authoring_task_active": "A prompt-writing task for this episode is already running. Wait for it to finish before submitting again",
     "project_migration_retry_failed": "The data upgrade still did not finish; the project files need repair first",
     "prompt_authoring_refused": "Prompt writing could not be submitted: {reason}",
+    "prompt_authoring_unavailable_custom": "Custom projects use hand-written prompts, not AI prompt writing",
+    "prompt_authoring_skill_unavailable": (
+        "The prompt-authoring skill is unavailable. Check .claude/skills/generate-script/references/writing-rules.md in the project"
+    ),
+    "agent_skill_unavailable": "The reference-material skill is unavailable. Check the corresponding skill file in the project",
+    "agent_skill_not_found": "Reference-material skill not found: {skill}",
     "ad_script_overwrite_required": "Regenerating replaces the formal script of this episode entirely. Review the loss list, acknowledge the overwrite and retry",
     "ad_script_task_active": "A script generation task for this episode is already running. Wait for it to finish before submitting again",
     "ad_script_refused": "AI script generation could not be submitted: {reason}",
@@ -776,9 +786,19 @@ MESSAGES = {
     "source_import_structure_failed": (
         "The generated script does not match the factory episode format. Try again or adjust the source text"
     ),
+    "source_import_quality_failed": (
+        "The generated script does not meet the Hongguo pacing standard (opening conflict, beat count, "
+        "commercial-break density or body length). Adjust the source text or try again"
+    ),
+    "source_import_model_timeout": "The text model did not respond in time. Check the provider connection or use a faster model",
+    "source_import_output_truncated": "The model output was truncated (output limit exceeded). Shorten the source text or use a model with a higher output limit",
     "source_import_generation_failed": "Failed to rewrite the source text. Try again later",
+    "source_import_skill_unavailable": (
+        "The source-rewrite skill is unavailable. Check .claude/skills/rewrite-source-episode/references/writing-rules.md in the project"
+    ),
     "text_backend_missing": "Configure a text model in Settings → Providers first",
     "story_planning_unavailable_source_import": "Story planning is not used by source-import projects",
+    "story_planning_unavailable_custom": "Story planning is not used by custom projects",
     "presentation_unavailable": "The selected video presentation is unavailable or no longer fits its media boundary",
     "project_config_invalid": "Invalid project configuration; check the parameters and retry",
     "invalid_discovery_format": "Unsupported model discovery format: {discovery_format}",

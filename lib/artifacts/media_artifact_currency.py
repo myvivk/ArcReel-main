@@ -42,16 +42,20 @@ from lib.project.legacy_reference_assets import (
     unit_reference_declarations,
 )
 from lib.project.project_manager import ProjectManager, resolve_episode_script_binding
-from lib.project.project_schema import parse_project_schema_version
+from lib.project.project_schema import parse_project_schema_version, resolve_creation_mode
 from lib.project.resource_paths import resource_relative_path
+from lib.prompts.prompt_utils import build_custom_video_action
+from lib.prompts.storyboard_video_projection import project_storyboard_prompt
 from lib.script.script_editor import resolve_items
 from lib.script.storyboard_sequence import (
     apply_storyboard_frame_mode,
+    resolve_confirmed_storyboard_reference_slots,
     resolve_storyboard_video_asset_images,
     resolve_storyboard_video_inputs,
     resolve_storyboard_video_slots,
     split_storyboard_video_asset_images,
     storyboard_motion_prompt,
+    uses_confirmed_storyboard_grid,
 )
 from lib.script.storyboard_video_request import (
     storyboard_asset_image_evidence,
@@ -66,6 +70,7 @@ from lib.speech.speech_artifact_provenance import (
     build_video_duration_basis,
     build_video_speech_basis,
     project_character_voice_evidence,
+    speech_basis_carries_narration,
 )
 from lib.speech.speech_composition import admit_script_unit, speech_policy_for_project
 
@@ -108,6 +113,12 @@ class VideoExecutionShape:
     reference_image_limit: int | None
     duration_tiers: tuple[int, ...]
     storyboard_input_version: int = 1
+    #: 这次付费请求是否把旁白一起交给了视频模型。取自执行时冻结的声音依据本身（旁白条目
+    #: ``speaker`` 为 null 的 v2 依据），不另存一位，两者不会漂移。
+    carries_narration: bool = False
+    #: 执行时冻结的 visual_prompt 是否是目标模型的投影对象（H3 等非 generic 方言）。
+    #: 时效复算必须用同一种形状，否则新视频会永远被判成「不当前」而只进历史版本。
+    projected_prompt: bool = False
 
     @classmethod
     def from_version_record(
@@ -118,12 +129,16 @@ class VideoExecutionShape:
         audio_speakers = _execution_reference_audio_speakers(version_metadata.get("execution_provider_media"))
         if audio_speakers is None:
             raise ValueError("version record does not list its provider media")
+        visual_inputs = artifact_currency.visual_basis.to_evidence_dict().get("inputs")
+        frozen_prompt = visual_inputs.get("visual_prompt") if isinstance(visual_inputs, Mapping) else None
         return cls(
             reference_audio_speakers=audio_speakers,
             voice_style_speakers=artifact_currency.voice_style_speakers,
             reference_image_limit=artifact_currency.reference_image_limit,
             duration_tiers=artifact_currency.duration_tiers,
             storyboard_input_version=artifact_currency.visual_basis.kind_version,
+            carries_narration=speech_basis_carries_narration(artifact_currency.speech_basis),
+            projected_prompt=isinstance(frozen_prompt, Mapping),
         )
 
 
@@ -135,6 +150,28 @@ class VideoBasisComponents:
 
     def compose(self) -> ArtifactBasis:
         return compose_video_artifact_basis(visual=self.visual, speech=self.speech, duration=self.duration)
+
+
+def _current_storyboard_visual_prompt(
+    project: Mapping[str, Any],
+    item: Mapping[str, Any],
+    *,
+    projected: bool,
+) -> object:
+    """按执行期同一种形状复算视频提示词。
+
+    执行期对非 generic 的目标模型方言存的是 ``project_storyboard_prompt`` 投影对象，
+    自定义创作存的是 ``build_custom_video_action`` 投影对象；generic / 无模型时才是原始
+    字符串。时效复算如果一律拿原始字符串，会把所有非 generic 成片都判成不当前。
+    """
+
+    raw = storyboard_motion_prompt(item)
+    if resolve_creation_mode(project) == "custom":
+        style = project.get("style") if isinstance(project.get("style"), str) else None
+        return build_custom_video_action(raw, style=style)
+    if projected:
+        return project_storyboard_prompt(item, duration_seconds=item.get("duration_seconds"))
+    return raw
 
 
 def project_video_basis_components(
@@ -177,19 +214,72 @@ def project_video_basis_components(
             voice_style_speakers=shape.voice_style_speakers,
             reference_audio_paths=selected_audio,
         ),
+        include_narration=shape.carries_narration,
     )
 
     if resource_type == "videos":
-        prompt = storyboard_motion_prompt(item)
+        prompt = _current_storyboard_visual_prompt(
+            project,
+            item,
+            projected=shape.projected_prompt,
+        )
         frame_evidence = None
+        asset_only = shape.storyboard_input_version in {4, 5}
         try:
-            if shape.storyboard_input_version >= 2:
+            if shape.storyboard_input_version >= 5:
+                # v5：视频发资产图 + 本镜已确认 K 帧；K 帧优先占用参考图名额，并参与时效。
+                slots = resolve_confirmed_storyboard_reference_slots(
+                    project_path=project_path,
+                    resource_id=resource_id,
+                    item=item,
+                )
+                available_assets = resolve_storyboard_video_asset_images(
+                    project_path=project_path,
+                    project=project,
+                    item=item,
+                )
+                selected_assets, _dropped_assets = split_storyboard_video_asset_images(
+                    available_assets,
+                    max_reference_images=shape.reference_image_limit,
+                    frame_count=len(slots.frames),
+                )
+                storyboard = None
+                end_frame = None
+                frame_evidence = [
+                    *storyboard_asset_image_evidence(selected_assets),
+                    *storyboard_frame_evidence(
+                        slots,
+                        project_path=project_path,
+                        items=storyboard_items if storyboard_items is not None else [item],
+                        id_field=id_field
+                        or ("shot_id" if "shot_id" in item else "segment_id" if "segment_id" in item else "scene_id"),
+                    ),
+                ]
+            elif asset_only:
+                # v4：视频只发资产图 + 提示词；K 帧/分镜图不进请求，也不参与时效。
+                available_assets = resolve_storyboard_video_asset_images(
+                    project_path=project_path,
+                    project=project,
+                    item=item,
+                )
+                selected_assets, _dropped_assets = split_storyboard_video_asset_images(
+                    available_assets,
+                    max_reference_images=shape.reference_image_limit,
+                    frame_count=0,
+                )
+                storyboard = None
+                end_frame = None
+                frame_evidence = storyboard_asset_image_evidence(selected_assets)
+            elif shape.storyboard_input_version >= 2:
+                use_grid = uses_confirmed_storyboard_grid(item)
                 slots = resolve_storyboard_video_slots(
                     project_path=project_path,
                     items=storyboard_items if storyboard_items is not None else [item],
                     id_field=id_field
                     or ("shot_id" if "shot_id" in item else "segment_id" if "segment_id" in item else "scene_id"),
                     resource_id=resource_id,
+                    use_previous=use_grid,
+                    use_grid=use_grid,
                 )
                 slots = apply_storyboard_frame_mode(slots, frame_mode)
                 if slots.reference_only:
@@ -237,6 +327,8 @@ def project_video_basis_components(
             if shape.storyboard_input_version >= 2
             else "",
             include_reference_assets=shape.storyboard_input_version >= 3,
+            asset_only=asset_only,
+            reference_keyframes=shape.storyboard_input_version >= 5,
         )
     elif resource_type == "reference_videos":
         declared = unit_reference_declarations(project, item)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -38,6 +39,36 @@ SHORT_SOURCE_CHARS = 1_500
 #: 连续性上下文最多回看的前序集数；更早的声明只作兜底，不无限增长提示词。
 MAX_CONTINUITY_EPISODES = 5
 
+#: 口播字数预算（阅读单位/秒）。下限保证本集信息量；上限扣掉机械分镜每段约 1.2 秒的
+#: 画面时间后得出（默认语速 5 字/秒，见 ``lib/speech/speech_rate.py``）。
+SPOKEN_MIN_UNITS_PER_SECOND = 4.0
+SPOKEN_MAX_UNITS_PER_SECOND = 4.5
+
+#: 内部导入稿的默认体量策略，不是已核实的红果统一审核条款。
+#: 与按语速推导的预算一起使用；平台或合作要求需按实际适用范围另外核实。
+SPOKEN_MIN_CHARS_FLOOR = 350
+
+#: 正文净字数的上限不写死区间，而由「口播上限 + 拍数上限 × 单动作行上限」推导——
+#: 导入稿按 2 秒/拍切，工厂档位的 350~500 固定区间会与 53 拍下限互相矛盾。
+MAX_ACTION_LINE_CHARS = 12
+
+#: 拍数：机检 E12 下限为 ceil(秒数 / 2)（每拍 2 秒）；提示词上限留 35% 拆拍余量。
+BEAT_SECONDS = 2.0
+MAX_BEATS_RATIO = 1.35
+
+
+def min_beats_for(seconds: int) -> int:
+    """本集拍数下限：每拍按 ``BEAT_SECONDS`` 预算，与机检 E12 同源。"""
+
+    return math.ceil(seconds / BEAT_SECONDS)
+
+
+def max_beats_for(seconds: int) -> int:
+    """本集拍数上限：拆拍余量，防止为凑拍写成电报式短句。"""
+
+    return int(seconds / BEAT_SECONDS * MAX_BEATS_RATIO)
+
+
 #: 原文与 meta 的相对目录（相对 ``source/`` 或项目根）。
 ORIGINAL_DIR = "source/import"
 
@@ -55,7 +86,11 @@ HEADER_LABELS: tuple[str, ...] = (
 
 @dataclass(frozen=True, slots=True)
 class SourceImportTier:
-    """篇幅档位：与前端 ``formatForDuration`` 同一分档（default / long / manju）。"""
+    """篇幅档位：与前端 ``formatForDuration`` 同一分档（default / long / manju）。
+
+    所有字数预算都由 ``target_seconds`` 推导，不在字段里写死：目标时长落在档位下沿时
+    （如标准档 91 秒、漫剧档 60 秒），写死的下限会高于按秒数算出的上限，区间直接为空。
+    """
 
     name: str
     label: str
@@ -64,8 +99,28 @@ class SourceImportTier:
     max_seconds: int
     max_scenes: int
     min_dialogue_lines: int
-    min_spoken_chars: int
     requires_mid_hook: bool
+
+    @property
+    def min_spoken_chars(self) -> int:
+        """口播下限：按秒数预算，并沿用内部导入稿的默认体量下限。"""
+
+        return max(SPOKEN_MIN_CHARS_FLOOR, round(self.target_seconds * SPOKEN_MIN_UNITS_PER_SECOND))
+
+    @property
+    def max_spoken_chars(self) -> int:
+        """口播上限：不低于下限；短档（如 75 秒）被红线顶到同一数字时不再留区间。"""
+
+        return max(self.min_spoken_chars, round(self.target_seconds * SPOKEN_MAX_UNITS_PER_SECOND))
+
+    @property
+    def body_char_bounds(self) -> tuple[int, int]:
+        """正文净字数区间：下限不低过口播下限，上限覆盖「口播顶满 + 拍数顶满」的写法。"""
+
+        return (
+            self.min_spoken_chars,
+            self.max_spoken_chars + max_beats_for(self.target_seconds) * MAX_ACTION_LINE_CHARS,
+        )
 
 
 _STANDARD_TIER = SourceImportTier(
@@ -76,7 +131,6 @@ _STANDARD_TIER = SourceImportTier(
     max_seconds=120,
     max_scenes=2,
     min_dialogue_lines=16,
-    min_spoken_chars=420,
     requires_mid_hook=False,
 )
 _LONG_TIER = SourceImportTier(
@@ -87,7 +141,6 @@ _LONG_TIER = SourceImportTier(
     max_seconds=195,
     max_scenes=3,
     min_dialogue_lines=24,
-    min_spoken_chars=720,
     requires_mid_hook=True,
 )
 _MANJU_TIER = SourceImportTier(
@@ -97,8 +150,8 @@ _MANJU_TIER = SourceImportTier(
     min_seconds=60,
     max_seconds=90,
     max_scenes=2,
-    min_dialogue_lines=10,
-    min_spoken_chars=300,
+    # 350 字红线顶上来后，10 行会被迫写成 35 字/行的超长句；提到 18 行让每句落在常规区间。
+    min_dialogue_lines=18,
     requires_mid_hook=False,
 )
 
@@ -128,7 +181,6 @@ def _replace_target(tier: SourceImportTier, target_seconds: int) -> SourceImport
         max_seconds=tier.max_seconds,
         max_scenes=tier.max_scenes,
         min_dialogue_lines=tier.min_dialogue_lines,
-        min_spoken_chars=tier.min_spoken_chars,
         requires_mid_hook=tier.requires_mid_hook,
     )
 
@@ -461,12 +513,11 @@ def validate_structure(
     if spoken_chars < tier.min_spoken_chars:
         failures.append(
             f"口播字数为 {spoken_chars}，少于本档下限 {tier.min_spoken_chars}"
-            "（角色台词与旁白/画外音合计，按约 5 字/秒折算）"
+            f"（角色台词与旁白/画外音合计；本档 {tier.target_seconds} 秒按约 4 字/秒折算）"
         )
-    max_spoken_chars = round(tier.target_seconds * 4.5)
-    if spoken_chars > max_spoken_chars:
+    if spoken_chars > tier.max_spoken_chars:
         failures.append(
-            f"口播字数为 {spoken_chars}，超过本档上限 {max_spoken_chars}"
+            f"口播字数为 {spoken_chars}，超过本档上限 {tier.max_spoken_chars}"
             "（机械分镜每段还要留约 1.2 秒画面；请延长单集目标时长，而不是压缩剧情）"
         )
     failures.extend(_declaration_order_failures(text, parsed))
@@ -534,6 +585,8 @@ __all__ = [
     "SourceImportTier",
     "collect_previous_episode_context",
     "derive_tier",
+    "max_beats_for",
+    "min_beats_for",
     "original_meta_relative_path",
     "original_text_relative_path",
     "read_original",

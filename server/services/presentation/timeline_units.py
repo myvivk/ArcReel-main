@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from lib.artifacts.version_manager import VersionManager
+from lib.artifacts.video_artifact_facts import current_video_carries_narration
 from lib.edit_timeline import EditTimelineError
 from lib.edit_timeline.model import EditTimelineContent
 from lib.final_cut.basis import video_resource_type_for
@@ -51,11 +52,12 @@ def load_episode_items(
 def unit_rendition(
     versions: VersionManager, *, kind: str, item: Mapping[str, Any], unit_id: str, narration: DraftNarration
 ) -> RenditionVariant:
-    """视频单元在所选旁白版本下实际取用的呈现版本；带旁白只作用于已有旁白配音的画外音单元。"""
+    """视频单元在所选旁白版本下实际取用的呈现版本；带旁白只作用于还需要独立旁白音的含旁白单元。"""
     return effective_unit_variant(
         narration,
-        admit_script_unit(kind, item).mode,
+        admit_script_unit(kind, item).preparation.has_narrator,
         has_narration_audio=versions.get_current_version("audio", unit_id) > 0,
+        video_carries_narration=current_video_carries_narration(versions, video_resource_type_for(kind), unit_id),
     )
 
 

@@ -11,8 +11,9 @@ PERSISTED_PROJECT_CONTENT_MODES: frozenset[str] = frozenset({"narration", "drama
 
 #: 创作模式（creation_mode）：表达「剧本从哪里来」，创建即定、之后不可变。
 #: ``ai_original`` 是存量与新项目的默认，剧本由 AI 原创链路产出；``source_import`` 的剧本由用户
-#: 粘贴的原文经服务端改写生成。它不参与 content_mode / generation_mode 的任何判定。
-CREATION_MODES: frozenset[str] = frozenset({"ai_original", "source_import"})
+#: 粘贴的原文经服务端改写生成；``custom`` 跳过 AI 剧本与 AI 分镜，由用户在自定义工作台手写每一镜。
+#: 它不参与 content_mode / generation_mode 的任何判定。
+CREATION_MODES: frozenset[str] = frozenset({"ai_original", "source_import", "custom"})
 DEFAULT_CREATION_MODE = "ai_original"
 
 

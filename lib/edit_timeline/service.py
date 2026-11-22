@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import shutil
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -14,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from lib.artifacts.formal_write import project_metadata_lock
 from lib.artifacts.rendered_artifact import timeline_renders_dir
+from lib.artifacts.version_manager import VersionManager
+from lib.artifacts.video_artifact_facts import current_video_carries_narration
 from lib.edit_timeline.errors import EditTimelineError
 from lib.edit_timeline.model import (
     EditClip,
@@ -145,14 +147,35 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-def mechanical_content(script: EpisodeScriptUnits) -> EditTimelineContent:
-    """按当前脚本顺序排列每个视频单元：整段使用、全部硬切，旁白挂在该单元的第一个片段上。"""
+def _narrated_video_units(versions: VersionManager, script: EpisodeScriptUnits) -> frozenset[str]:
+    """这一集里 current 视频已自带旁白的单元。
+
+    机械新建时间线时读一次；纯脚本推演没有 versions 可读时调用方不传。
+    """
+
+    resource_type = script.video_resource_type
+    return frozenset(
+        unit.unit_id
+        for unit in script.units
+        if unit.has_narrator and current_video_carries_narration(versions, resource_type, unit.unit_id)
+    )
+
+
+def mechanical_content(script: EpisodeScriptUnits, *, narrated_videos: Container[str] = ()) -> EditTimelineContent:
+    """按当前脚本顺序排列每个视频单元：整段使用、全部硬切，旁白挂在该单元的第一个片段上。
+
+    ``narrated_videos`` 是已经由视频原生音轨念出旁白的单元 ID：它们的原声轨里就是旁白，
+    默认原音量而不是压低的画外音垫底音量。调用方在没有 current 视频的场合（纯脚本推演）
+    可以不给，退化成正按脚本发声归属取值。
+    """
     return EditTimelineContent(
         clips=tuple(
             EditClip(
                 id=f"c{index}",
                 unit_id=unit.unit_id,
-                source_volume=default_source_volume(unit.speech_mode),
+                source_volume=default_source_volume(
+                    unit.speech_mode, video_carries_narration=unit.unit_id in narrated_videos
+                ),
                 carries_narration=True,
             )
             for index, unit in enumerate(script.units, start=1)
@@ -242,7 +265,8 @@ class EditTimelineService:
     ) -> EditTimelineDocument:
         store = self._store(project_name)
         script = load_episode_script_units(self._projects, project_name, episode)
-        content = mechanical_content(script)
+        versions = VersionManager(self._projects.get_project_path(project_name))
+        content = mechanical_content(script, narrated_videos=_narrated_video_units(versions, script))
         with store.locked_episode(episode):
             _ensure_name_free(store, episode, name)
             document = _new_document(

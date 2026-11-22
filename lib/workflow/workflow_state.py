@@ -36,6 +36,7 @@ from lib.project.project_migration_failure import (
     load_migration_verdict,
 )
 from lib.project.project_migration_report import MigrationReport, load_migration_report
+from lib.project.project_schema import resolve_creation_mode
 from lib.project.source_revision import SourceRevisionResult, SourceScope, compute_source_revision
 from lib.project.story_plan_docs import episode_plan_asset_names, marker_asset_names
 from lib.references.reference_admission import admit_storyboard_items
@@ -47,6 +48,7 @@ from lib.script.script_models import get_generated_assets, script_duration_total
 from lib.script.script_skeleton import SKELETONS, STORYBOARD_ITEM_ID_PATTERN, ensure_route_skeleton, resolve_kind_items
 from lib.script.short_drama_source import read_short_drama_source_markdown, short_drama_source_relative_path
 from lib.workflow.operation_admission import (
+    NOT_APPLICABLE,
     AdmissionReason,
     AdmissionState,
     OperationAdmission,
@@ -1497,17 +1499,26 @@ class WorkflowStateService:
             and is_episode_complete(ArtifactCount.of(videos, total=len(items)), has_edit_timeline=bool(timeline_ids))
         )
 
-        operations[WorkflowActionType.AUTHOR_PROMPTS] = admit_author_prompts(
-            formal_script=formal_present,
-            pending_ids=pending_ids,
-            draft_pending=False,
+        custom_mode = resolve_creation_mode(project) == "custom"
+        operations[WorkflowActionType.AUTHOR_PROMPTS] = (
+            NOT_APPLICABLE
+            if custom_mode
+            else admit_author_prompts(
+                formal_script=formal_present,
+                pending_ids=pending_ids,
+                draft_pending=False,
+            )
         )
-        operations[WorkflowActionType.GENERATE_SHOT_GRIDS] = admit_shot_grids(
-            mode,
-            generation_mode=generation_mode,
-            formal_script=formal_present,
-            missing_ids=artifacts["shot_grids"].get("missing_ids", []),
-            pending_prompt_ids=pending_ids,
+        operations[WorkflowActionType.GENERATE_SHOT_GRIDS] = (
+            NOT_APPLICABLE
+            if custom_mode
+            else admit_shot_grids(
+                mode,
+                generation_mode=generation_mode,
+                formal_script=formal_present,
+                missing_ids=artifacts["shot_grids"].get("missing_ids", []),
+                pending_prompt_ids=pending_ids,
+            )
         )
         episode_args = {"episode_id": number}
         mechanical_meta = _script_data.get("short_drama_meta") if isinstance(_script_data, Mapping) else None
@@ -1559,6 +1570,35 @@ class WorkflowStateService:
                     ),
                 )
         if not factory_source:
+            # 自定义创作没有工厂 Markdown：资产、提示词、分镜图与视频都在自定义工作台里完成。
+            # 仍先拦资产缺口，其余交给工作台自己的操作条，不在这里给出工厂专属的下一步。
+            if custom_mode:
+                if content.unregistered_references or content.referenced_assets_without_description or missing_sheets:
+                    return respond(
+                        target,
+                        _action(
+                            WorkflowActionType.PREPARE_EPISODE_ASSETS,
+                            "custom assets need registration, descriptions or sheets",
+                            args=episode_args,
+                            ids=list(
+                                dict.fromkeys(
+                                    [
+                                        *content.unregistered_references,
+                                        *content.referenced_assets_without_description,
+                                        *missing_sheets,
+                                    ]
+                                )
+                            ),
+                        ),
+                    )
+                return respond(
+                    target,
+                    _action(
+                        WorkflowActionType.NONE,
+                        "custom studio manages assets, prompts, storyboards and videos",
+                        args=episode_args,
+                    ),
+                )
             return respond(
                 target,
                 _action(
@@ -1571,14 +1611,18 @@ class WorkflowStateService:
             return respond(target, _action(WorkflowActionType.NONE, "the formal script is invalid"))
         if artifacts["storyboards"].get("state") == "blocked" or artifacts["videos"].get("state") == "blocked":
             return respond(target, _action(WorkflowActionType.NONE, "media artifact currency is blocked"))
-        if generation_mode == "storyboard" and artifacts["shot_grids"]["missing_ids"]:
+        # 参考素材（宫格 K 帧）是视频请求的输入：缺视频的分镜若还没有确认宫格，先补参考素材，
+        # 不把用户直接推到必然被准入拒绝的视频生成。
+        missing_videos = set(artifacts["videos"]["missing_ids"])
+        missing_grids = set(artifacts["shot_grids"].get("missing_ids", []))
+        if blocked_by_grids := sorted(missing_videos & missing_grids):
             return respond(
                 target,
                 _action(
                     WorkflowActionType.GENERATE_SHOT_GRIDS,
-                    "reference materials are missing",
+                    "video clips need confirmed reference materials",
                     args=episode_args,
-                    ids=artifacts["shot_grids"]["missing_ids"],
+                    ids=blocked_by_grids,
                 ),
             )
         if artifacts["videos"]["missing_ids"]:

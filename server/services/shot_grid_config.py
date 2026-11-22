@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
+from lib.artifacts.artifact_registration import forget_current_resource_artifact
 from lib.infra.api_errors import (
     BadGatewayError,
     BadRequestError,
@@ -99,7 +100,11 @@ def assert_layout(rows: int, cols: int) -> None:
 
 
 def _storyboard_shot(projects: ProjectManager, project_name: str, *, script_file: str, episode: int, shot_id: str):
-    """这一集这一镜的剧本条目；不是工厂派生状态或找不到分镜时拒绝。"""
+    """这一集这一镜的剧本条目与全集分镜表；不是工厂派生状态或找不到分镜时拒绝。
+
+    分镜表一并返回，供 ``ShotGridManager.find`` 按脚本绑定选出当前宫格记录——同一分镜
+    可能留着多份历史快照，只按最新文件取会读到过期记录。
+    """
 
     script = projects.load_script(project_name, script_file)
     require_factory_script(
@@ -109,7 +114,7 @@ def _storyboard_shot(projects: ProjectManager, project_name: str, *, script_file
     shot = next((item for item in items if str(item.get(id_field, "")) == shot_id), None)
     if script.get("episode") != episode or shot is None:
         raise NotFoundError("shot_grid_shot_missing")
-    return shot, (id_field, char_field, scene_field, prop_field)
+    return shot, items, (id_field, char_field, scene_field, prop_field)
 
 
 def _now() -> str:
@@ -132,11 +137,13 @@ def save_grid_config(
     同规格保存保留已有结果和实际出图留证；改规格才重置。手写格数必须精确匹配。
     """
 
-    shot, _ = _storyboard_shot(projects, project_name, script_file=script_file, episode=episode, shot_id=shot_id)
+    shot, items, (id_field, _, _, _) = _storyboard_shot(
+        projects, project_name, script_file=script_file, episode=episode, shot_id=shot_id
+    )
     scene_revision = scene_revision_of(shot_scene_text(shot))
     assert_layout(rows, cols)
     manager = ShotGridManager(projects.get_project_path(project_name))
-    grid = manager.find(script_file=script_file, shot_id=shot_id)
+    grid = manager.find(script_file=script_file, shot_id=shot_id, items=items, id_field=id_field)
     if grid is None:
         # 首次保存：记录按本次规格新建，逐格文本与留证照常落盘——新建分支不能吞掉 prompt，
         # 否则弹窗里写好的逐格文本在「确定」这一步被丢掉，出图只能回退去解析 scene。
@@ -178,6 +185,67 @@ def save_grid_config(
     return grid
 
 
+def unconfirm_grid(
+    projects: ProjectManager,
+    project_name: str,
+    *,
+    grid_id: str,
+) -> ShotGrid:
+    """取消确认并把该宫格从分镜的绑定里摘掉，保留图片供查看、再次确认或重做。
+
+    HTTP 路由与 Agent 工具共用这一份判定：已确认的宫格会锁住规格、也会挡住重做入口，
+    「谁有权解锁」在两处必须一致，否则 Agent 改完提示词仍然出不了图。
+    """
+
+    manager = ShotGridManager(projects.get_project_path(project_name))
+    grid = manager.get(grid_id)
+    if grid is None:
+        raise NotFoundError("shot_grid_missing")
+    if grid.status in _GENERATING_STATUSES:
+        raise ConflictError("shot_grid_busy")
+    if grid.status != "confirmed":
+        return grid
+
+    def mark_unconfirmed(current: ShotGrid) -> None:
+        if current.to_dict() != grid.to_dict():
+            raise ConflictError("shot_grid_busy")
+        current.status = "completed"
+        current.confirmed_at = None
+        current.updated_at = _now()
+        for cell in current.cells:
+            cell.confirmed = False
+
+    def unbind() -> None:
+        removed_binding: list[bool] = []
+
+        def forget(_script_path) -> None:
+            if removed_binding:
+                forget_current_resource_artifact(
+                    projects.get_project_path(project_name),
+                    resource_type="storyboards",
+                    resource_id=grid.shot_id,
+                    script_file=grid.script_file,
+                )
+
+        with projects.locked_script(project_name, grid.script_file, validate=False, on_commit=forget) as script:
+            items, id_field, _, _, _ = get_storyboard_items(script)
+            shot = next((item for item in items if str(item.get(id_field, "")) == grid.shot_id), None)
+            if shot is None:
+                raise NotFoundError("shot_grid_shot_missing")
+            assets = shot.setdefault("generated_assets", {})
+            binding = assets.get("shot_grid", {})
+            if binding.get("grid_id") and binding.get("grid_id") != grid_id:
+                raise ConflictError("shot_grid_busy")
+            if binding.get("grid_id") == grid_id:
+                assets.pop("shot_grid", None)
+                if assets.get("storyboard_image") == grid.composite_path:
+                    assets.pop("storyboard_image", None)
+                    removed_binding.append(True)
+            projects.update_scene_status(shot)
+
+    return manager.update_formal(grid_id, mark_unconfirmed, on_commit=unbind) or grid
+
+
 def save_grid_draft(
     projects: ProjectManager,
     project_name: str,
@@ -198,10 +266,12 @@ def save_grid_draft(
     不能在草稿里被悄悄改掉。
     """
 
-    _storyboard_shot(projects, project_name, script_file=script_file, episode=episode, shot_id=shot_id)
+    _, items, (id_field, _, _, _) = _storyboard_shot(
+        projects, project_name, script_file=script_file, episode=episode, shot_id=shot_id
+    )
     assert_layout(rows, cols)
     manager = ShotGridManager(projects.get_project_path(project_name))
-    grid = manager.find(script_file=script_file, shot_id=shot_id)
+    grid = manager.find(script_file=script_file, shot_id=shot_id, items=items, id_field=id_field)
     if grid is None:
         grid = ShotGrid.create(episode=episode, script_file=script_file, shot_id=shot_id, rows=rows, cols=cols)
         grid.prompt = prompt
@@ -330,7 +400,7 @@ async def author_grid_cells(
     )
     from lib.backends.text_generator import TextGenerator
 
-    shot, (_, char_field, scene_field, prop_field) = _storyboard_shot(
+    shot, _, (_, char_field, scene_field, prop_field) = _storyboard_shot(
         projects, project_name, script_file=script_file, episode=episode, shot_id=shot_id
     )
     assert_layout(rows, cols)

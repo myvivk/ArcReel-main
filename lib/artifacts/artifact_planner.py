@@ -41,6 +41,7 @@ from lib.artifacts.generation_input import (
 )
 from lib.artifacts.media_artifact_currency import build_current_audio_artifact_basis, build_current_video_artifact_basis
 from lib.artifacts.version_manager import VersionManager, selected_manual_upload_snapshot
+from lib.artifacts.video_artifact_facts import video_record_carries_narration
 from lib.artifacts.video_visual_provenance import resolve_video_aspect_ratio
 from lib.artifacts.visual_artifact_provenance import (
     GridStoryboardVisual,
@@ -231,6 +232,26 @@ class SharedVersionMetadata:
         parsed = decode(raw)
         self._raw, self._parsed = raw, parsed
         return parsed
+
+
+def _version_history_carries_narration(bucket: object, unit_id: str) -> bool:
+    """``versions.json`` 里该资源当前选中的视频是否自带旁白。
+
+    输入是 ``_load_versions()`` 的解析结果（``{resource_type: {unit_id: {...}}}``），不是
+    ``VersionManager``：规划期只读一份内存快照，不为了这一位再开一遍版本文件。
+    """
+
+    history = bucket.get(unit_id) if isinstance(bucket, Mapping) else None
+    if not isinstance(history, Mapping):
+        return False
+    selected_version = history.get("current_version")
+    records = history.get("versions")
+    if type(selected_version) is not int or selected_version <= 0 or not isinstance(records, list):
+        return False
+    for record in records:
+        if isinstance(record, Mapping) and record.get("version") == selected_version:
+            return video_record_carries_narration(record)
+    return False
 
 
 def _refusal_reason(refused: InputRefused) -> str:
@@ -1354,8 +1375,11 @@ class TargetStatePlanner:
         audio_version = audio.get("current_version") if isinstance(audio, Mapping) else None
         effective = effective_unit_variant(
             narration,
-            admit_script_unit(episode.kind, item, policy=speech_policy_for_project(self.project)).mode,
+            admit_script_unit(
+                episode.kind, item, policy=speech_policy_for_project(self.project)
+            ).preparation.has_narrator,
             has_narration_audio=type(audio_version) is int and audio_version > 0,
+            video_carries_narration=_version_history_carries_narration(bucket, unit_id),
         )
         presentation = self.current_presentation_bases.get(
             ArtifactKey.episode_presentation(episode.episode, unit_id, effective)

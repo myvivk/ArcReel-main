@@ -58,6 +58,7 @@ ComfyUI has no shared convention for parameters: each node in an export carries 
 | Positive prompt | Writes the prompt body without `Avoid:` lines; required |
 | Negative prompt | Appends exclusions from the prompt's `Avoid:` lines to the node's existing literal value |
 | Start frame, end frame, reference images | Uploads assets supplied for this request and writes the references returned by ComfyUI into image-loader nodes |
+| Reference audio | Uploads the supplied audio and writes it into `LoadAudio` nodes in `ref_audios.ref_audio_N` slot order; the binding decides which `LoadAudio` nodes are reference audio, while the slot number always comes from the wiring |
 | Width, height | Converts the aspect ratio and resolution tier, then rounds each value down to its alignment step |
 | Frame count | Converts seconds using the frame rate and aligns the result to `step × n + 1` |
 | Frame rate | Read-only binding; ArcReel reads the workflow literal for its conversions and never overwrites it |
@@ -80,6 +81,19 @@ When inference picks the wrong node, or too many candidates tie, there are two w
   The declared name is normalized (lowercased, runs of non-alphanumerics collapsed to underscores) and must then equal the semantic key — so `Reference Images` and `reference_images` are the same thing.
 
 Both mechanisms only raise a candidate's score. What finally counts is the binding you confirm and save on the import screen.
+
+### 3.3 Audio workflows (RunningHub) {#audio-workflows}
+
+A TTS workflow on RunningHub can switch its media type to speech. Audio endpoints have four bindings:
+
+| Binding | ArcReel behavior |
+|---|---|
+| Text | The narration task text is written into this node; required |
+| Voice | The selected voice preset is mapped to a voice description and written into this node |
+| Language | The language of the narration request is written into this node |
+| Output node | Retrieves the audio saved by this node; required |
+
+Audio endpoints currently support RunningHub cloud workflows only; local ComfyUI audio transport is not implemented. The endpoint detail hides request preview and test connection — audition through project narration generation. After pulling a TTS workflow from RunningHub, switch the media type to speech, confirm the bindings, then save.
 
 ## 4. Size, Duration, and Seed {#parameters}
 
@@ -119,6 +133,7 @@ Start frames, end frames, and reference images all trigger a graph rewrite when 
 
 - **Start and end frames:** the loader node is removed when no value is supplied, together with downstream branches that are no longer reachable.
 - **Reference images:** images fill the slots in order and surplus slots are removed — but only when ArcReel recognizes the input a slot feeds as optional or as one side of a two-way merge node. When it cannot tell, nothing is removed and the last image is repeated into the surplus slots instead: a slightly off composition beats guessing a required input away and having ComfyUI reject the submission. If no image is supplied at all, the loader nodes keep their literal values.
+- **Reference audio:** audio fills the slots in slot order; a slot with no value keeps the workflow's literal value and no node is removed. An empty binding means the workflow accepts no reference audio, and ArcReel stops declaring the model as supporting voice input.
 
 If a branch to be removed reaches the output chain, the request fails with `comfyui_image_drop_unsupported`; supply the missing images or use a workflow that accepts that input combination.
 

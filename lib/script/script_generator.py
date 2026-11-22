@@ -25,7 +25,12 @@ from lib.artifacts.artifact_provenance import (
     build_episode_script_basis,
 )
 from lib.backends.providers import CallPurpose
-from lib.backends.text_backends.base import DEFAULT_MAX_OUTPUT_TOKENS, TextGenerationRequest, TextTaskType
+from lib.backends.text_backends.base import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    TextCapability,
+    TextGenerationRequest,
+    TextTaskType,
+)
 from lib.backends.text_generator import TextGenerator
 from lib.config.registry import PROVIDER_REGISTRY
 from lib.config.resolver import ConfigResolver
@@ -35,12 +40,17 @@ from lib.infra.text_utils import strip_json_code_fences
 from lib.project.project_manager import ProjectManager
 from lib.project.story_plan_docs import factory_authoring_context
 from lib.prompts.model_specs import parse_backend_ref, resolve_video_prompt_spec
+from lib.prompts.prompt_authoring_skill import (
+    PromptAuthoringSkillError,
+    read_prompt_authoring_skill_for_model,
+)
 from lib.prompts.prompt_builders_script import (
     build_drama_prompt,
     render_drama_content_for_prompt_authoring,
     render_video_model_brief,
 )
 from lib.script.grid.keyframe_parser import shot_scene_text
+from lib.script.neighboring_scenes import neighboring_scene_context, previous_video_evidence
 from lib.script.prompt_authoring_scope import (
     PromptAuthoringSelection,
     PromptOverwrite,
@@ -54,11 +64,17 @@ from lib.script.script_models import (
 )
 from lib.script.script_revision import content_fingerprint, formal_script_filename
 from lib.script.script_skeleton import resolve_declared_kind, resolve_kind_items
-from lib.script.short_drama_import import assets_missing_description, fragment_scene_names, scene_place_name
+from lib.script.short_drama_import import (
+    assets_missing_description,
+    fill_utterance_metadata,
+    fragment_scene_names,
+    scene_place_name,
+)
 from lib.script.short_drama_source import load_short_drama_source, short_drama_source_relative_path
 from lib.script.shot_prompt_standard import (
     collapse_blank_lines,
     handoff_problem,
+    immobile_anchor_displacement_problem,
     lint_shot_prompt,
     seam_prop_problem,
     storyboard_motion_prompt_problem,
@@ -74,9 +90,9 @@ _NO_ENTRY_TO_AUTHOR_NOTE = (
     "本次没有要编写的条目：运行时不会调用文本模型；要覆盖已有视觉层，请用 entry_ids 点名条目并传 rewrite=true。"
 )
 
-#: 编写产物最多调用几次文本模型：首轮 + 带拒绝原因的返修轮；穷尽仍不合格就报错，
-#: 不落盘半成品（与 AI 分镜的 ``_PLAN_ATTEMPTS`` 同一闸、同一口径，D-10）。
-_PROMPT_AUTHORING_ATTEMPTS = 5
+#: 编写产物最多调用几次文本模型：首轮 + 1 次带拒绝原因的自动返修。仍不合格就把逐条缺陷
+#: 交还 Agent / 用户决定是否继续返修，不再长时间自转，也不落盘半成品。
+_PROMPT_AUTHORING_ATTEMPTS = 2
 
 
 def _entry_asset_names(item: Mapping[str, Any]) -> set[str]:
@@ -141,6 +157,19 @@ class PromptAuthoringTargetError(ValueError):
     """提示词编写的对象无效：该集尚无正式脚本，或 ``entry_ids`` 点名的条目不在正式脚本里。"""
 
 
+class PromptAuthoringRejected(Exception):
+    """自动返修轮次耗尽：携带逐条未通过原因，交由 Agent / 用户决定是否继续返修。
+
+    这不是调用失败：模型调用本身成功，只是输出没过校验。表现为拒绝落盘，而不是抛出
+    堆栈让上层结束会话。
+    """
+
+    def __init__(self, failures: list[tuple[str, str]]) -> None:
+        self.failures = failures
+        detail = "；".join(f"{entry_id or '整批'}：{reason}" for entry_id, reason in failures)
+        super().__init__(f"分镜提示词未通过校验：{detail}")
+
+
 @dataclass(frozen=True, slots=True)
 class PromptAuthoringTargets:
     """一次提示词编写的对象：正式脚本快照，与本次要补视觉层的条目（按剧本顺序）。"""
@@ -203,6 +232,7 @@ class ScriptGenerator:
         *,
         config_resolver: ConfigResolver | None = None,
         video_prompt_spec: str | None = None,
+        video_backend_ref: tuple[str, str] | None = None,
     ):
         """
         初始化生成器
@@ -213,11 +243,14 @@ class ScriptGenerator:
             config_resolver: 能力解析器；缺省时解析期构造连接生产数据库的 ConfigResolver。
             video_prompt_spec: 目标视频端点声明的提示词规范（如 ``minimax-h3-local``）；由调用方
                 从执行期同一份 generation context 解析后传入，决定写作侧按哪套方言注入。
+            video_backend_ref: 执行期 generation context 解析出的视频模型 ``(provider, model)``；
+                项目里尚未落 ``video_provider_r2v`` 时用它补齐写作侧的目标模型事实。
         """
         self.project_path = Path(project_path)
         self.generator = generator
         self.config_resolver = config_resolver
         self.video_prompt_spec = video_prompt_spec
+        self.video_backend_ref = video_backend_ref
         self._artifact_basis: ArtifactBasisDescriptor | None = None
 
         # 加载 project.json
@@ -263,6 +296,7 @@ class ScriptGenerator:
         *,
         config_resolver: ConfigResolver | None = None,
         video_prompt_spec: str | None = None,
+        video_backend_ref: tuple[str, str] | None = None,
     ) -> "ScriptGenerator":
         """异步工厂方法，自动从 DB 加载供应商配置创建 TextGenerator。"""
         project_name = Path(project_path).name
@@ -273,6 +307,7 @@ class ScriptGenerator:
             generator,
             config_resolver=config_resolver,
             video_prompt_spec=video_prompt_spec,
+            video_backend_ref=video_backend_ref,
         )
 
     def _load_prompt_authoring_targets(
@@ -408,6 +443,15 @@ class ScriptGenerator:
         )
 
         base_prompt = await self._build_visual_prompt(episode, targets, instructions)
+        evidence_text, evidence_images = await previous_video_evidence(
+            self.project_path,
+            targets.items,
+            targets.ids,
+            vision_available=TextCapability.VISION in self.generator.backend.capabilities,
+            id_field=targets.id_field,
+        )
+        if evidence_text:
+            base_prompt += "\n\n" + evidence_text
         registered = self._registered_asset_names()
         rejection: str | None = None
         visual_by_id: dict[str, dict] = {}
@@ -449,6 +493,7 @@ class ScriptGenerator:
             return failures
 
         pending_entry: str | None = None
+        outstanding: list[tuple[str, str]] = []
         for _attempt in range(_PROMPT_AUTHORING_ATTEMPTS):
             if pending_entry is None:
                 prompt = (
@@ -459,6 +504,7 @@ class ScriptGenerator:
                 result = await self._generate_text(
                     TextGenerationRequest(
                         prompt=prompt,
+                        images=evidence_images or None,
                         response_schema=_visual_response_schema(targets),
                         max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
                     )
@@ -477,10 +523,12 @@ class ScriptGenerator:
                     episode=episode,
                 )
                 if failures:
+                    outstanding = failures
                     pending_entry, rejection = failures[0]
                     continue
                 failures = await semantic_failures(visual)
                 if failures:
+                    outstanding = failures
                     pending_entry, rejection = failures[0]
                     continue
                 break
@@ -494,9 +542,12 @@ class ScriptGenerator:
                 rejection=rejection or "未通过校验",
                 instructions=instructions,
             )
+            if evidence_text:
+                prompt += "\n\n" + evidence_text
             result = await self._generate_text(
                 TextGenerationRequest(
                     prompt=prompt,
+                    images=evidence_images or None,
                     response_schema=_visual_response_schema(targets),
                     max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
                 )
@@ -512,21 +563,26 @@ class ScriptGenerator:
             replacement = parsed[0]
             failures = self._authored_visual_failures([replacement], targets, registered, episode=episode)
             if failures:
+                outstanding = failures
                 rejection = f"分镜 {pending_entry} 局部修复不合格：{failures[0][1]}"
                 continue
             visual_by_id[pending_entry] = replacement
             visual = [visual_by_id[entry_id] for entry_id in targets.ids]
             failures = self._authored_visual_failures(visual, targets, registered, episode=episode)
             if failures:
+                outstanding = failures
                 pending_entry, rejection = failures[0]
                 continue
             failures = await semantic_failures(visual)
             if failures:
+                outstanding = failures
                 pending_entry, rejection = failures[0]
                 continue
             break
         else:
-            raise ValueError(f"AI 返回的分镜提示词不可用：{rejection}")
+            # 自动返修到此为止：把逐条缺陷交还 Agent / 用户，由用户决定是否继续返修。
+            # 这里不落盘半成品，也不抛普通异常把会话直接结束。
+            raise PromptAuthoringRejected(outstanding or [(pending_entry or "", rejection or "未通过校验")])
         authored = self._merge_visual_layer(targets, visual, episode)
         script_data = self._authored_script(episode, targets, authored)
         pm = ProjectManager.for_project_dir(self.project_path)
@@ -564,6 +620,7 @@ class ScriptGenerator:
             episode,
             instructions,
             previous_prompts=self._previous_prompt_map(targets),
+            neighbor_context=neighboring_scene_context(targets.items, targets.ids, id_field=targets.id_field),
         )
         return _with_field_scope(prompt, targets)
 
@@ -615,6 +672,7 @@ class ScriptGenerator:
             episode,
             repair_instructions,
             previous_prompts=self._previous_prompt_map(targets),
+            neighbor_context=neighboring_scene_context(targets.items, targets.ids, id_field=targets.id_field),
         )
         return _with_field_scope(prompt, targets)
 
@@ -711,6 +769,12 @@ class ScriptGenerator:
             entry_id = str(item[targets.id_field])
             fields = targets.fields_of(entry_id)
             original = original_by_id[entry_id]
+            position = order.index(entry_id) if entry_id in order else -1
+            previous_prompt = ""
+            if position > 0:
+                previous_id = order[position - 1]
+                previous_item = authored_by_id.get(previous_id) or stored.get(previous_id)
+                previous_prompt = shot_scene_text(previous_item) if isinstance(previous_item, Mapping) else ""
             if "image_prompt" in fields:
                 scene_text = shot_scene_text(item)
                 if not scene_text.strip():
@@ -724,18 +788,18 @@ class ScriptGenerator:
                 ):
                     failures.append((entry_id, f"分镜 {entry_id} 的 image_prompt 未通过标准分镜提示词校验：{problem}"))
                     continue
+                if problem := immobile_anchor_displacement_problem(str(original.get("source_text") or ""), scene_text):
+                    failures.append((entry_id, f"分镜 {entry_id} 的 image_prompt {problem}"))
+                    continue
                 if problem := storyboard_motion_prompt_problem(scene_text, original.get("duration_seconds")):
                     failures.append((entry_id, f"分镜 {entry_id} 的 image_prompt 未通过动态分镜提示词校验：{problem}"))
                     continue
-                if entry_id in order and (position := order.index(entry_id)) > 0:
-                    previous_id = order[position - 1]
-                    previous_item = authored_by_id.get(previous_id) or stored.get(previous_id)
-                    previous_prompt = shot_scene_text(previous_item) if isinstance(previous_item, Mapping) else ""
+                if position > 0:
                     if not previous_prompt.strip():
                         failures.append(
                             (
                                 entry_id,
-                                f"分镜 {entry_id} 的前一条分镜（{previous_id}）还没有 image_prompt："
+                                f"分镜 {entry_id} 的前一条分镜（{order[position - 1]}）还没有 image_prompt："
                                 f"{translate('prompt_authoring_previous_missing')}",
                             )
                         )
@@ -803,6 +867,10 @@ class ScriptGenerator:
         finished = copy.deepcopy(authored)
         for item in finished:
             item.pop(PENDING_AUTHORING_FIELD, None)
+            # 存量剧本的发声条目没有时序锚点：提示词编写顺带按源稿顺序补齐，H3 方言才能
+            # 把每句台词内联回它自己的镜头。
+            if targets.kind == "scenes":
+                fill_utterance_metadata(item)
             if not visual_layer_complete(targets.kind, item):
                 item[PENDING_AUTHORING_FIELD] = True
         # 正式剧本的 id 是写回定位锚，不随提示词编写改变。
@@ -833,15 +901,25 @@ class ScriptGenerator:
             provider, model = parse_backend_ref(self.project_json.get(key))
             if provider and model:
                 return provider, model
+        if self.video_backend_ref is not None:
+            return self.video_backend_ref
         return "", ""
+
+    def _video_model_spec(self) -> object | None:
+        """项目当前视频模型的提示词规范；未配置模型时返回 None。"""
+
+        provider_id, model_id = self._video_backend_ref()
+        if not provider_id or not model_id:
+            return None
+        return resolve_video_prompt_spec(provider_id, model_id, declared=self.video_prompt_spec)
 
     def _video_model_brief(self) -> str | None:
         """写作侧 prompt 的「目标视频模型」块；未配置模型时返回 None（不注入）。"""
 
         provider_id, model_id = self._video_backend_ref()
-        if not provider_id or not model_id:
+        spec = self._video_model_spec()
+        if not provider_id or not model_id or spec is None:
             return None
-        spec = resolve_video_prompt_spec(provider_id, model_id, declared=self.video_prompt_spec)
         return render_video_model_brief(
             spec,
             provider_id=provider_id,
@@ -864,9 +942,12 @@ class ScriptGenerator:
         instructions: str | None = None,
         *,
         previous_prompts: Mapping[str, str] | None = None,
+        neighbor_context: Mapping[str, str] | None = None,
     ) -> str:
         """构建 drama prompt_authoring（视觉层）prompt：把分镜产物渲染为输入，仅求本次字段。"""
-        scenes_content = render_drama_content_for_prompt_authoring(content_scenes, previous_prompts)
+        scenes_content = render_drama_content_for_prompt_authoring(
+            content_scenes, previous_prompts, project=self.project_json, neighbor_context=neighbor_context
+        )
         # 碎片空间必须写在分镜内容之前：放在结尾的事实块里，模型会当作可选背景直接省掉。
         if fragments := self._fragment_scenes(episode):
             places = "、".join(scene_place_name(name) for name in fragments)
@@ -874,17 +955,36 @@ class ScriptGenerator:
                 f"【本集碎片空间】{places}：只作压在画面里的冷光 / 叠影 / 画外声，"
                 "必须出现在首镜；它不是本幕空间，也不占场景名额。\n\n" + scenes_content
             )
+        prompt_spec = self._video_model_spec()
+        authoring_language = str(getattr(prompt_spec, "authoring_language", "") or "").strip()
+        provider_id, model_id = self._video_backend_ref()
+        try:
+            # 写作规则按当前视频模型选择：模型专用的单镜头/多镜头规则不同，不能一份通吃。
+            project_skill = read_prompt_authoring_skill_for_model(
+                self.project_path,
+                provider_id=provider_id,
+                model_id=model_id,
+            )
+        except PromptAuthoringSkillError as exc:
+            raise PromptAuthoringTargetError(str(exc)) from exc
         prompt = build_drama_prompt(
             style=self.project_json.get("style", ""),
             style_description=self.project_json.get("style_description", ""),
             scenes_content=scenes_content,
             episode=episode,
             aspect_ratio=self._resolve_aspect_ratio(),
-            # 输出语言与 script_plan（normalize）同取项目 source_language，避免非中文项目 script_plan 内容与 prompt_authoring 视觉割裂
-            target_language=self.project_json.get("source_language") or "中文",
+            # 输出语言与 script_plan（normalize）同取项目 source_language；目标模型若在
+            # authoring_language 里声明了写作语言，以模型要求为准。
+            target_language=(
+                "English"
+                if authoring_language.casefold().startswith("en")
+                else self.project_json.get("source_language") or "中文"
+            ),
             instructions=instructions,
             # 分镜提示词同时是视频生成消费的唯一提示词：配了视频模型就按该模型的方言写。
             model_facts=self._video_model_brief(),
+            # 项目内的唯一写作 skill：每次编写前重新读取，改完下一次立即生效。
+            project_skill=project_skill,
         )
         context = factory_authoring_context(self.project_path, episode)
         self._artifact_basis = ArtifactBasisDescriptor.from_basis(

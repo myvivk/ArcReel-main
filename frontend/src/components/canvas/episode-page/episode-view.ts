@@ -8,6 +8,8 @@ export type CanvasView = "board";
 export interface EpisodeViewFacts {
   hasScript: boolean;
   demo: boolean;
+  /** 自定义创作没有集原文链路，隐藏「原文」页签（剧本由工作台手写）。 */
+  custom?: boolean;
 }
 
 /**
@@ -15,10 +17,14 @@ export interface EpisodeViewFacts {
  * （资产 → 先补剧本，剪辑 → 先生成视频），禁用的页签只说「不能点」，说不出下一步。
  */
 export function episodeViewTabs(facts: EpisodeViewFacts): EpisodeView[] {
-  return facts.demo ? ["board"] : [...EPISODE_VIEWS];
+  if (facts.demo) return ["board"];
+  // 自定义创作的分镜工作台是独立页面，集页只保留资产与剪辑两个查看入口。
+  if (facts.custom) return ["assets", EPISODE_VIEW_EDIT];
+  return [...EPISODE_VIEWS];
 }
 
 export function defaultEpisodeView(facts: EpisodeViewFacts): EpisodeView {
+  if (facts.custom) return EPISODE_VIEW_EDIT;
   return facts.demo || facts.hasScript ? "board" : EPISODE_VIEW_SOURCE;
 }
 

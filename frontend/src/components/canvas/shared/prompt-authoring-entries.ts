@@ -16,6 +16,39 @@ function filled(value: unknown): boolean {
   return Boolean(value);
 }
 
+/** 弹窗条目当前可用于评测与优化的正文与时长。 */
+export interface PromptAuthoringEntryContent {
+  text: string;
+  durationSeconds: number | null;
+}
+
+/** 取一条分镜的提示词正文与时长；没有提示词时返回空串。 */
+export function promptAuthoringEntryContent(script: unknown, id: string): PromptAuthoringEntryContent {
+  if (!script || typeof script !== "object") return { text: "", durationSeconds: null };
+  const record = script as Record<string, unknown>;
+  const shape = ENTRY_SHAPES.find((candidate) => Array.isArray(record[candidate.key]));
+  if (!shape) return { text: "", durationSeconds: null };
+  const items = record[shape.key] as unknown[];
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    if (item[shape.idField] !== id) continue;
+    const prompt = item.image_prompt;
+    const text =
+      typeof prompt === "string"
+        ? prompt.trim()
+        : prompt && typeof prompt === "object" && typeof (prompt as { scene?: unknown }).scene === "string"
+          ? ((prompt as { scene: string }).scene ?? "").trim()
+          : "";
+    const duration = item.duration_seconds;
+    return {
+      text,
+      durationSeconds: typeof duration === "number" && Number.isFinite(duration) ? duration : null,
+    };
+  }
+  return { text: "", durationSeconds: null };
+}
+
 /** 从正式脚本取出弹窗清单（剧本顺序）。 */
 export function promptAuthoringEntries(script: unknown): PromptAuthoringEntry[] {
   if (!script || typeof script !== "object") return [];

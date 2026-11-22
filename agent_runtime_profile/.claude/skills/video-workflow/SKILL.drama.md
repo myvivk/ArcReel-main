@@ -11,9 +11,9 @@ description: 短剧工厂的创作与制作编排入口。用户要求做短剧�
 使用 `plan.steps[]`、`plan.status.operations`、`next_action` 和 `next_alternatives` 作权威判断，
 Read 只补充已选动作需要的内容，不按文件存在性或聊天记忆另建状态机。
 
-固定流程：工厂质量闭环与七工件入库 → 本集资产 → 机械分镜（结构）→ 分镜提示词编写 → 每镜 K 帧确认
-→ 视频 / 声音 → 剪辑导出。
-动作表和回执纪律见 [workflow-plan](../../references/workflow-plan.md)。
+固定流程：工厂质量闭环与七工件入库 → 本集资产 → 机械分镜（结构）→ 分镜提示词编写
+→ 参考素材 K 帧 → 视频 / 声音 → 剪辑导出。参考素材 K 帧是视频请求的输入：需先确认，
+缺失或未确认时视频准入拒绝。动作表和回执纪律见 [workflow-plan](../../references/workflow-plan.md)。
 
 ## 工厂内容
 
@@ -33,15 +33,18 @@ Read 只补充已选动作需要的内容，不按文件存在性或聊天记忆
 结构落盘后 `image_prompt` 为空、条目待编写；下一步 `author_prompts` 用 `generate_episode_script` 写提示词。Agent 不自行改分镜。
 源稿变化后必须重新机械分镜，再继续生成。
 
-## 提示词与参考素材
+## 提示词与可选参考素材
 
 `author_prompts`：使用 `generate-script`，独立写 `fields=["image_prompt"]`；输入是上一步落盘的分镜结构，不增删、不重排分镜。
-`generate_shot_grids`：先用 `configure_shot_grid` 写这一镜的规格（2×2 / 2×3 / 3×3）与逐格镜头文本，
-需要时先调 `author_shot_grid_prompt` 写格；再调 `mcp__arcreel__generate_shot_grids` 出图（省略 `shot_ids`
-只补缺，点名不传空数组）。
-每镜保存完整联系表和逐格关系，此步骤不能用一张独立分镜图代替。
-K 帧是否可用由用户在分镜详情逐镜确认；工具不代替确认，已确认的宫格也不能走批量重做。
-`generate_storyboards` 只用于用户点名的工厂视觉图操作，走 `generate-storyboard`，不改变 K 帧依赖。
+提示词按项目当前视频模型规范编写；MiniMax H3 走官方 Ref2VA 口径（正文用项目语言、逐段时间、声景单独成行）。
+每段先用「视觉：」写一句与 K 帧对齐的画面锚点，再用「动作：」写一个主要攻防拍并写清开始到结束；
+画面与台词平行推进，每段必须有戏剧增量（新信息 / 新威胁 / 新代价 / 关系变化），
+不能连续两段只是说话、对视或环境。
+`generate_shot_grids`：视频前必须完成的步骤。先用 `configure_shot_grid` 写这一镜的规格（2×2 / 2×3 / 3×3），
+再调 `mcp__arcreel__generate_shot_grids` 出图（省略 `shot_ids` 只补缺，点名不传空数组）。
+K 帧随视频请求下发并优先占用参考图名额；必须由用户在分镜详情点「确认参考素材」，工具不替用户确认，
+缺失或未确认时视频准入拒绝。
+`generate_storyboards` 只用于用户点名的工厂视觉图操作，走 `generate-storyboard`；它不替代 K 帧确认。
 
 ## 视频与剪辑
 
@@ -52,7 +55,8 @@ K 帧是否可用由用户在分镜详情逐镜确认；工具不代替确认，
 不把计划空 `requested_ids` 传成工具的显式空 ID 数组。
 
 `create_edit_timeline`：使用 `edit-video`。项目选择 TTS 且缺 narrator 配音时，
-使用 `generate-narration-audio` 补齐；视频生成不等待 TTS。
+使用 `generate-narration-audio` 补齐；视频生成不等待 TTS。视频模型自带旁白的单元
+（有声模型下旁白随视频请求下发）不算缺配音，不重复生成。
 随后调用 `mcp__arcreel__create_timeline({"from":"script","episode":N,"name":"完整版"})`。
 时间线至少一条即完成制作步骤，按用户要求继续剪辑、预览、出片或导出剪映。
 

@@ -56,10 +56,17 @@ export type UtteranceKind = "dialogue" | "voiceover";
  * speaker、voiceover 带 speaker）编译期即被拒，与后端 Utterance 契约一致。
  */
 export interface DialogueUtterance {
+  speaker_variant?: string | null;
   kind: "dialogue";
   /** 角色台词必带非空说话人。 */
   speaker: string;
   text: string;
+  /** 台词起点（秒，相对本分镜起点）；机械分镜/提示词编写自动写入，与 shot 二选一。 */
+  at?: number;
+  /** 台词所在分镜段号（1 起）；与 at 二选一。 */
+  shot?: number;
+  /** 画外发声：角色不在这句台词的画面里。提示词会标 off-screen，不做口型。 */
+  off_screen?: boolean;
 }
 
 export interface VoiceoverUtterance {
@@ -67,6 +74,12 @@ export interface VoiceoverUtterance {
   /** 无说话人画外音：speaker 恒为 null 或缺省。 */
   speaker?: null;
   text: string;
+  /** 旁白起点（秒，相对本分镜起点）；机械分镜/提示词编写自动写入。 */
+  at?: number;
+  /** 旁白所在分镜段号（1 起）；与 at 二选一。 */
+  shot?: number;
+  /** 编辑器往返时保留；画外音天然画外，渲染不读该字段。 */
+  off_screen?: boolean;
 }
 
 export type Utterance = DialogueUtterance | VoiceoverUtterance;
@@ -130,12 +143,25 @@ export interface VideoPrompt {
   shot_sequence?: VideoPromptShot[];
 }
 
+/** 已确认宫格在分镜上的绑定（confirm 写入 generated_assets.shot_grid）。 */
+export interface ShotGridBinding {
+  grid_id: string;
+  layout?: string;
+  rows?: number;
+  cols?: number;
+  composite_path?: string | null;
+  cell_paths?: string[];
+  confirmed_at?: string | null;
+}
+
 export interface GeneratedAssets {
   storyboard_image: string | null;
   storyboard_last_image: string | null;  // grid mode last frame
   storyboard_grid_images?: string[];     // complete ordered K0..Kn references
   grid_id: string | null;                // source grid ID
   grid_cell_index: number | null;        // cell index in source grid
+  /** 当前分镜绑定的已确认宫格；storyboard_image 指向其合成图或切图时，参考素材区按 K 帧显示。 */
+  shot_grid?: ShotGridBinding | null;
   video_clip: string | null;
   video_thumbnail: string | null;
   video_uri: string | null;
@@ -206,6 +232,14 @@ export interface DramaScene {
   generated_assets?: GeneratedAssets;
   /** 待编写：视觉层尚未由提示词编写补出。新增条目时置位、提示词编写写回后清除，只读。 */
   pending_authoring?: boolean;
+  /** 自定义创作工作台的镜头标题；AI 路线不读取。 */
+  title?: string;
+  /** 自定义创作工作台的景别；AI 路线不读取。 */
+  shot_size?: string;
+  /** 自定义创作工作台的运镜；AI 路线不读取。 */
+  camera_motion?: string;
+  /** 自定义创作的单帧画面提示词；只用于生成分镜图，为空时从前面的视频提示词派生。 */
+  custom_image_prompt?: string;
 }
 
 /** Novel source information (present in both episode script types). */

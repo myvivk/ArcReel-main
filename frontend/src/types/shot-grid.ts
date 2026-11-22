@@ -36,7 +36,35 @@ export interface ShotGridPlan {
   cell_paths?: string[];
   confirmed_at?: string | null;
   video_aspect_ratio?: "9:16" | "16:9" | null;
+  /** 出图时解析出的目标视频模型 `provider/model`；与项目当前模型不一致时提示重做。 */
+  video_backend?: string | null;
+  /** 出图时实际使用的参考素材写作 skill 相对路径。 */
+  reference_skill?: string | null;
   stale?: boolean;
+  /** 该宫格是否是脚本里当前分镜的显式绑定；重切后的旧宫格仍在记录里但为 false，不能生成视频。 */
+  bound?: boolean;
+}
+
+/** 参考素材弹窗的目标视频模型与参考图预算；K 帧与资产图共享每请求参考图名额。 */
+export interface ShotGridVideoModelBudget {
+  available: boolean;
+  video_backend: string | null;
+  label: string | null;
+  max_reference_images: number | null;
+  asset_count: number;
+  /** K 帧优先可用的参考图总名额；资产图使用剩余名额，null 表示无上限。 */
+  max_cells: number | null;
+  /** 宫格上一次生成时使用的目标模型。 */
+  grid_video_backend: string | null;
+  model_changed: boolean;
+  /** 当前视频模型命中的出图 skill；默认规则为 default。 */
+  reference_skill: string;
+  reference_skill_id: string;
+  reference_skill_label: string | null;
+  /** 宫格上一次使用的 skill 与当前选择不一致。 */
+  skill_changed: boolean;
+  /** 模型解析失败时的问题码；不影响通用口径出图。 */
+  problem: string | null;
 }
 
 export interface ShotGridVersion {

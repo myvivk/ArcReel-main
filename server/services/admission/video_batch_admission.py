@@ -22,7 +22,7 @@ from lib.artifacts.artifact_activation import (
     ArtifactCurrencyResolver,
     active_artifact_currency_resolver,
 )
-from lib.artifacts.artifact_input_claims import resolve_usable_storyboard_video_slots
+from lib.artifacts.artifact_input_claims import resolve_usable_storyboard_video_reference_images
 from lib.artifacts.artifact_manifest import ArtifactKey
 from lib.config.resolver import ConfigResolver, video_bucket_for_request
 from lib.db import async_session_factory
@@ -50,6 +50,7 @@ from lib.generation.video_request_facts import (
     VideoRequestFactsFailure,
     evaluate_video_request_facts,
 )
+from lib.project.project_schema import resolve_creation_mode
 from lib.prompts.model_specs import VideoPromptSpec, parse_backend_ref, resolve_video_prompt_spec
 from lib.prompts.prompt_utils import (
     VideoReferenceLabel,
@@ -62,8 +63,7 @@ from lib.script.script_models import get_generated_assets
 from lib.script.storyboard_sequence import (
     StoryboardImageUnavailable,
     StoryboardVideoSlots,
-    apply_storyboard_frame_mode,
-    require_confirmed_storyboard_grid,
+    resolve_confirmed_storyboard_reference_slots,
     resolve_storyboard_video_asset_images,
     split_storyboard_video_asset_images,
     storyboard_motion_prompt_item_problem,
@@ -477,6 +477,19 @@ def _project_language(project: Mapping[str, Any]) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
+def _custom_mode(project: Mapping[str, Any]) -> bool:
+    return resolve_creation_mode(project) == "custom"
+
+
+def _custom_style(project: Mapping[str, Any]) -> str | None:
+    """自定义创作要补进视频正文的项目画风；其他路线由 AI 提示词自带画风。"""
+
+    if resolve_creation_mode(project) != "custom":
+        return None
+    style = project.get("style")
+    return style if isinstance(style, str) and style.strip() else None
+
+
 def _project_spec(project: Mapping[str, Any]) -> VideoPromptSpec | None:
     """项目当前视频模型对应的提示词规范；未配置模型时 None（通用口径）。"""
 
@@ -498,8 +511,13 @@ def storyboard_video_prompt(
     spec: VideoPromptSpec | None = None,
     references: Sequence[VideoReferenceLabel] | None = None,
     language: str | None = None,
+    include_narration: bool = False,
+    custom_style: str | None = None,
+    custom_mode: bool = False,
 ) -> str:
-    prompt = resolve_storyboard_video_prompt(item, spec)
+    # 自定义创作的正文就是手写 image_prompt；其余路线由 resolve_storyboard_video_prompt
+    # 从条目提示词投影。投影后的正文再交给 render 出口套目标模型规范。
+    prompt = item.get("image_prompt") if custom_mode else resolve_storyboard_video_prompt(item, spec)
     # 与执行路径共用 render_storyboard_video_prompt：入队快照与实发文本同构，反向约束尾词
     # 由该出口统一追加（执行期对已带尾词的字符串幂等）。
     rendered = render_storyboard_video_prompt(
@@ -513,18 +531,22 @@ def storyboard_video_prompt(
         spec=spec,
         references=references,
         language=language,
+        include_narration=include_narration,
+        custom_style=custom_style,
+        custom_mode=custom_mode,
     )
-    # K 引用有界（D-17）：越界文本写回时已被拒，这里在计费前再拦一次——声明了不存在的参考图
-    # 只会在供应商那边失败，成本更高。
-    assets = get_generated_assets(item)
-    grid = assets.get("shot_grid")
-    cells = grid.get("cell_paths") if isinstance(grid, Mapping) else None
-    count = slots.cell_count if slots is not None else len(cells) if isinstance(cells, list) else 0
-    problems = keyframe_reference_problems(rendered, count)
-    if problems:
+    # K 引用有界（D-17）：本镜已确认的 K 帧随请求下发，正文越界引用只会在供应商那边
+    # 失败；越界文本写回时已被拒，这里在计费前再拦一次。
+    keyframe_count = (
+        slots.cell_count
+        if slots is not None
+        else sum(1 for reference in (references or ()) if reference.kind == "keyframe")
+    )
+    if problems := keyframe_reference_problems(rendered, keyframe_count):
         item_id = item.get("segment_id") or item.get("scene_id") or item.get("shot_id")
         raise ValueError(
-            f"动态分镜提示词引用了不存在的关键帧: {'、'.join(problems)}（本分镜宫格共 {count} 格，id={item_id}）"
+            f"动态分镜提示词引用了不存在的关键帧: {'、'.join(problems)}"
+            f"（本分镜宫格共 {keyframe_count} 格，id={item_id}）"
         )
     return rendered
 
@@ -540,6 +562,15 @@ async def resolve_voice_context(project: dict[str, Any], content_mode: str) -> d
     if await resolve_project_is_silent(project):
         return None
     return project.get("characters") or {}
+
+
+async def resolve_narration_delivery(project: dict[str, Any]) -> bool:
+    """旁白是否交给视频模型念（成片有声即交付）。
+
+    与 ``resolve_voice_context`` 的无声判据同源：模型不产音或本集关闭音频时为 ``False``，
+    旁白改由 TTS 或后期配音交付。入队、预览、计划三处读同一个判定，提示词才不会分叉。
+    """
+    return not await resolve_project_is_silent(project)
 
 
 async def audio_switch_conflict(
@@ -579,45 +610,43 @@ def _video_reference_plan(
     project: dict[str, Any],
     item: dict[str, Any],
     episode: int,
-    items: Sequence[Any],
-    id_field: str,
     resource_id: str,
-    resolver: ArtifactCurrencyResolver | None,
     max_reference_images: int | None,
 ) -> tuple[StoryboardVideoSlots, list[VideoReferenceLabel]]:
-    """本次请求实际会下发的参考图序列：资产图（参考图模式）+ K 帧，顺序即编号。
+    """本次请求实际会下发的参考图序列：资产图 + 本镜已确认的 K 帧，顺序即编号。
 
-    执行路径与准入路径共用本函数，编号、计数与实发列表因此同源；资产图按
-    ``max_reference_images`` 的剩余名额截断，不会挤掉 K 帧、也不会超发。
+    视频输入固定为「资产图 + 唯一动态分镜提示词 + 已确认 K 帧」；K 帧优先占用参考图
+    名额，资产图只用剩余名额。执行路径与准入路径共用本函数，编号、计数与实发列表
+    因此同源。
     """
 
-    require_confirmed_storyboard_grid(item, resource_id)
-    if problem := storyboard_motion_prompt_item_problem(project, item):
+    if resolve_creation_mode(project) != "custom" and (problem := storyboard_motion_prompt_item_problem(project, item)):
         raise ValueError(f"动态分镜提示词不符合视频生成要求: {problem}")
-    slots = resolve_usable_storyboard_video_slots(
+    slots = resolve_confirmed_storyboard_reference_slots(
+        project_path=project_dir,
+        resource_id=resource_id,
+        item=item,
+    )
+    # 宫格与切格共享整张宫格图的正式身份：准入这里先认领一次，执行期再复检。
+    resolve_usable_storyboard_video_reference_images(
         project_path=project_dir,
         project=project,
         episode=episode,
         resource_id=resource_id,
-        items=items,
-        id_field=id_field,
-        resolver=resolver,
+        item=item,
     )
-    slots = apply_storyboard_frame_mode(slots, "reference")
-    references: list[VideoReferenceLabel] = []
-    if slots.reference_only:
-        assets = resolve_storyboard_video_asset_images(project_path=project_dir, project=project, item=item)
-        selected_assets, _dropped_assets = split_storyboard_video_asset_images(
-            assets,
-            max_reference_images=max_reference_images,
-            frame_count=len(slots.frames),
-        )
-        references.extend(VideoReferenceLabel(name, kind) for kind, name, _path in selected_assets)
-        references.extend(
-            VideoReferenceLabel(f"K{frame.keyframe_index}", "keyframe")
-            for _role, frame in slots.frames
-            if frame.keyframe_index is not None
-        )
+    assets = resolve_storyboard_video_asset_images(project_path=project_dir, project=project, item=item)
+    selected_assets, _dropped_assets = split_storyboard_video_asset_images(
+        assets,
+        max_reference_images=max_reference_images,
+        frame_count=len(slots.frames),
+    )
+    references = [VideoReferenceLabel(name, kind) for kind, name, _path in selected_assets]
+    references.extend(
+        VideoReferenceLabel(f"K{frame.keyframe_index}", "keyframe")
+        for _role, frame in slots.frames
+        if frame.keyframe_index is not None
+    )
     return slots, references
 
 
@@ -636,6 +665,7 @@ def build_storyboard_video_specs(
     voice_characters: dict[str, Any] | None = None,
     storyboard_items: Sequence[Any] | None = None,
     max_reference_images: int | None = None,
+    include_narration: bool = False,
 ) -> tuple[list[TaskSpec], list[UnitAdmissionTicket]]:
     """Build the Storyboard-mode specs, refusing each unit that cannot be requested.
 
@@ -680,15 +710,11 @@ def build_storyboard_video_specs(
                 project=project,
                 item=item,
                 episode=episode,
-                items=storyboard_items if storyboard_items is not None else items,
-                id_field=id_field,
                 resource_id=str(item_id),
-                resolver=resolver,
                 max_reference_images=max_reference_images,
             )
         except (OSError, ValueError) as exc:
-            # 分镜图本身不可用是最常见的一种，给出下一步该跑什么，而不是只报路径。
-            advice = "，请先运行 generate_storyboards" if isinstance(exc, StoryboardImageUnavailable) else ""
+            advice = "，请先确认参考素材 K 帧" if isinstance(exc, StoryboardImageUnavailable) else ""
             refused.append(
                 refused_ticket(
                     str(item_id),
@@ -709,6 +735,9 @@ def build_storyboard_video_specs(
                 spec=_project_spec(project),
                 references=references or None,
                 language=_project_language(project),
+                include_narration=include_narration,
+                custom_style=_custom_style(project),
+                custom_mode=_custom_mode(project),
             )
         except Exception as exc:
             refused.append(
@@ -838,37 +867,36 @@ async def admit_storyboard_video_request(
                         project=project,
                         item=items_by_id[spec.resource_id],
                         episode=episode,
-                        items=storyboard_items if storyboard_items is not None else items,
-                        id_field=id_field,
                         resource_id=spec.resource_id,
-                        resolver=None,
                         max_reference_images=request_facts.max_reference_images,
                     )
-                    count = len(references) or len(slots.references)
+                    count = len(references)
                     if spec.payload is not None:
                         spec.payload["storyboard_reference_count"] = count
+                    voice = VoiceRenderSettings.from_request_facts(request_facts)
                     audio = resolve_storyboard_audio_inputs(
                         project=project,
                         project_path=project_dir,
                         item=items_by_id[spec.resource_id],
                         slots=slots,
-                        voice=VoiceRenderSettings.from_request_facts(request_facts),
+                        voice=voice,
                     )
                     if spec.payload is not None:
                         spec.payload["prompt"] = storyboard_video_prompt(
                             items_by_id[spec.resource_id],
                             content_mode=content_mode or str(project.get("content_mode") or "narration"),
-                            voice_characters=None
-                            if not request_facts.requested_generate_audio or request_facts.voice_consistency == "none"
-                            else project.get("characters") or {},
+                            voice_characters=None if voice.is_silent else project.get("characters") or {},
                             slots=slots,
                             asset_links=storyboard_asset_links(
                                 project, items_by_id[spec.resource_id], project_dir.name
                             ),
                             audio_speakers=audio.speakers,
-                            spec=resolve_video_prompt_spec(request_facts.provider_id, request_facts.model_id),
+                            spec=_project_spec(project),
                             references=references or None,
                             language=_project_language(project),
+                            include_narration=voice.carries_narration,
+                            custom_style=_custom_style(project),
+                            custom_mode=_custom_mode(project),
                         )
                     if audio.paths and (
                         request_facts.voice_consistency != "native"
@@ -902,7 +930,7 @@ async def admit_storyboard_video_request(
                 problems.append(
                     GenerationProblem(
                         code="video_reference_images_exceeded" if limit else "video_reference_images_unsupported",
-                        detail="关键帧数量超过模型上限，请调整宫格规格或更换模型",
+                        detail="参考图数量超过模型上限，请减少宫格格数、减少本镜出场资产或更换模型",
                         action=GenerationAction.CONFIGURE_PROVIDER,
                         params={
                             "provider": request_facts.provider_id,
@@ -938,6 +966,7 @@ __all__ = [
     "artifact_state_tickets",
     "audio_switch_conflict",
     "build_storyboard_video_specs",
+    "resolve_narration_delivery",
     "resolve_voice_context",
     "screen_storyboard_items",
     "speech_admission_problems",

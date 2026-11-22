@@ -1,0 +1,34 @@
+{
+  "media_type": "audio",
+  "semantic_keys": {
+    "text": {
+      "input_names": ["text"],
+      "class_types": ["TDQwen3TTSVoiceDesign"],
+      "input_name_class_types": {
+        "text": ["TDQwen3TTSVoiceDesign"]
+      }
+    },
+    "voice": {
+      "input_names": ["instruct"],
+      "class_types": ["TDQwen3TTSVoiceDesign"],
+      "input_name_class_types": {
+        "instruct": ["TDQwen3TTSVoiceDesign"]
+      }
+    },
+    "language": {
+      "input_names": ["language"],
+      "class_types": ["TDQwen3TTSVoiceDesign"],
+      "input_name_class_types": {
+        "language": ["TDQwen3TTSVoiceDesign"]
+      }
+    }
+  },
+  "output_candidates": [
+    { "class_type": "SaveAudio" },
+    { "class_type": "SaveAudioMP3" },
+    { "class_type": "SaveAudioOpus" }
+  ],
+  "excluded_output_class_types": ["PreviewAudio", "PreviewAudioUI"],
+  "steps": {},
+  "constant_nodes": {}
+}

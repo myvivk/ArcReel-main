@@ -60,6 +60,7 @@ from server.services.admission.video_batch_admission import (
     admit_storyboard_video_request,
     artifact_state_tickets,
     build_storyboard_video_specs,
+    resolve_narration_delivery,
     resolve_voice_context,
     screen_storyboard_items,
     storyboard_item_aliases,
@@ -462,6 +463,7 @@ class _StoryboardBatch:
 
         voice_characters = await resolve_voice_context(self.sb.project, self.sb.content_mode)
         return build_storyboard_video_specs(
+            include_narration=await resolve_narration_delivery(self.sb.project),
             items=items,
             id_field=self.screening.id_field,
             content_mode=self.sb.content_mode,

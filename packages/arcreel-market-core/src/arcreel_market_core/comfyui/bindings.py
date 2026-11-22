@@ -22,6 +22,7 @@ VIDEO_BINDING_KEYS = (
     "start_image",
     "end_image",
     "reference_images",
+    "reference_audios",
     "width",
     "height",
     "frames",
@@ -42,14 +43,31 @@ IMAGE_BINDING_KEYS = (
     "output",
 )
 
+#: 音频端点可用的语义键：文本、音色（或音色描述）、语种与产物。
+AUDIO_BINDING_KEYS = (
+    "text",
+    "voice",
+    "language",
+    "output",
+)
+
 #: ``media_type`` → 该媒体类型允许的语义键。
 BINDING_KEYS_BY_MEDIA_TYPE: dict[str, frozenset[str]] = {
     "image": frozenset(IMAGE_BINDING_KEYS),
     "video": frozenset(VIDEO_BINDING_KEYS),
+    "audio": frozenset(AUDIO_BINDING_KEYS),
 }
 
-#: 两种媒体类型都必须绑定的语义键：没有提示词无从下笔，没有产物取不到成片。
-REQUIRED_BINDING_KEYS = ("prompt", "output")
+#: 各媒体类型都必须绑定的语义键：没有提示词无从下笔，没有产物取不到成片；音频端点的「提示词」
+#: 是待合成的文本。
+REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE: dict[str, tuple[str, ...]] = {
+    "image": ("prompt", "output"),
+    "video": ("prompt", "output"),
+    "audio": ("text", "output"),
+}
+
+#: 两种生成媒体类型都必须绑定的语义键。音频端点用 :data:`REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE`。
+REQUIRED_BINDING_KEYS = REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE["video"]
 
 
 def targets_of(raw: object) -> tuple[Mapping[str, Any], ...]:

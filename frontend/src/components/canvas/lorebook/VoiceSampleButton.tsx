@@ -21,6 +21,7 @@ import { useConfigStatusStore } from "@/stores/config-status-store";
 import { useTasksStore } from "@/stores/tasks-store";
 import type { TaskItem } from "@/types";
 import { isAssetBusy, useAssetBusyNames } from "./assetBusyGuard";
+import { buildVoiceInstruct } from "./voice-instruct";
 import { useTrackWrite } from "./useAssetWrites";
 import { errMsg } from "@/utils/async";
 
@@ -38,6 +39,10 @@ interface VoiceOption {
 interface VoiceSampleButtonProps {
   projectName: string;
   characterName: string;
+  /** 角色的声音风格；音色描述型后端以它为基础生成音色描述。 */
+  voiceStyle?: string;
+  /** 角色描述：只用来补性别与年龄，不写进合成文本。 */
+  profileDescription?: string;
   /** 详情编辑器里其它生成/写入占用中：禁用入口 */
   busy?: boolean;
   /** 确认保存成功后触发，供调用方重新加载角色资产 */
@@ -51,6 +56,8 @@ interface VoiceSampleButtonProps {
 export function VoiceSampleButton({
   projectName,
   characterName,
+  voiceStyle = "",
+  profileDescription = "",
   busy = false,
   onSaved,
 }: VoiceSampleButtonProps) {
@@ -61,7 +68,9 @@ export function VoiceSampleButton({
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesConfigured, setVoicesConfigured] = useState(true);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
+  const [voiceMode, setVoiceMode] = useState<"preset" | "description">("preset");
   const [selectedVoice, setSelectedVoice] = useState("");
+  const [voiceDescription, setVoiceDescription] = useState("");
   const [text, setText] = useState("");
   const [taskId, setTaskId] = useState<string | null>(null);
   const [localSubmitting, setLocalSubmitting] = useState(false);
@@ -117,6 +126,7 @@ export function VoiceSampleButton({
         if (controller.signal.aborted) return;
         setVoicesConfigured(res.configured);
         setVoices(res.voices);
+        setVoiceMode(res.voice_mode === "description" ? "description" : "preset");
         setSelectedVoice((prev) => prev || res.voices[0]?.id || "");
       })
       .catch((err) => {
@@ -140,6 +150,11 @@ export function VoiceSampleButton({
     }
     setText(t("voice_sample_text_default"));
     setSelectedVoice("");
+    // 音色描述型后端按十二个维度组织角色声音：性别/年龄/音高/语速/音量/清晰度/流畅度/口音/
+    // 质感/情绪/语调/性格。角色还没写风格时也给出完整默认值，仍可编辑。
+    setVoiceDescription(
+      buildVoiceInstruct(voiceStyle, profileDescription, characterName) || t("voice_sample_description_default"),
+    );
     setTaskId(null);
     // 复位播放态：上一次打开期间播放过的样本，其 <audio> 元素随 taskId 清空已卸载，
     // 但 isPreviewPlaying 独立于 taskId,不会跟着卸载自动复位——不重置的话，本次新样本
@@ -171,6 +186,11 @@ export function VoiceSampleButton({
     invalidateStalePreview();
   };
 
+  const handleVoiceDescriptionChange = (value: string) => {
+    setVoiceDescription(value);
+    invalidateStalePreview();
+  };
+
   const handleTextChange = (value: string) => {
     setText(value);
     invalidateStalePreview();
@@ -178,7 +198,8 @@ export function VoiceSampleButton({
 
   const handleGenerate = async () => {
     const trimmed = text.trim();
-    if (!trimmed || !selectedVoice || generating || confirming) return;
+    const voiceValue = voiceMode === "description" ? voiceDescription.trim() : selectedVoice;
+    if (!trimmed || !voiceValue || generating || confirming) return;
     // 弹窗打开期间占用态可能已变化，提交前从 store 读取最新占用态复核（见 docs/standards/frontend-ui.md）。
     if (busy || isAssetBusy("character", projectName, characterName)) {
       useAppStore.getState().pushToast(t("voice_sample_resource_busy"), "error");
@@ -192,7 +213,7 @@ export function VoiceSampleButton({
     // 播放态就此卡死，永远进不了播放。
     setIsPreviewPlaying(false);
     try {
-      const res = await enqueueCharacterVoiceSample(projectName, characterName, trimmed, selectedVoice);
+      const res = await enqueueCharacterVoiceSample(projectName, characterName, trimmed, voiceValue);
       setTaskId(res.taskIds[0] ?? null);
     } catch (err) {
       useAppStore.getState().pushToast(errMsg(err), "error");
@@ -254,28 +275,43 @@ export function VoiceSampleButton({
               <p className="text-sm text-muted-foreground">{t("voice_sample_not_configured_hint")}</p>
             ) : (
               <div className="flex flex-col gap-4">
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor={voiceFieldId}>{t("voice_sample_voice_label")}</Label>
-                  <Select
-                    items={selectItems}
-                    value={selectedVoice || null}
-                    onValueChange={(next) => {
-                      if (next !== null) handleVoiceChange(next);
-                    }}
-                    disabled={voicesLoading || voices.length === 0 || locked}
-                  >
-                    <SelectTrigger id={voiceFieldId} className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {voices.map((v) => (
-                        <SelectItem key={v.id} value={v.id}>
-                          {v.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                {voiceMode === "description" ? (
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor={voiceFieldId}>{t("voice_sample_voice_description_label")}</Label>
+                    <Textarea
+                      id={voiceFieldId}
+                      value={voiceDescription}
+                      onChange={(e) => handleVoiceDescriptionChange(e.target.value)}
+                      maxLength={300}
+                      rows={2}
+                      disabled={locked}
+                    />
+                    <p className="text-xs text-muted-foreground">{t("voice_sample_voice_description_hint")}</p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor={voiceFieldId}>{t("voice_sample_voice_label")}</Label>
+                    <Select
+                      items={selectItems}
+                      value={selectedVoice || null}
+                      onValueChange={(next) => {
+                        if (next !== null) handleVoiceChange(next);
+                      }}
+                      disabled={voicesLoading || voices.length === 0 || locked}
+                    >
+                      <SelectTrigger id={voiceFieldId} className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {voices.map((v) => (
+                          <SelectItem key={v.id} value={v.id}>
+                            {v.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
 
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor={textFieldId}>{t("voice_sample_text_label")}</Label>
@@ -333,7 +369,14 @@ export function VoiceSampleButton({
             <Button
               variant={succeeded ? "outline" : "default"}
               onClick={() => void handleGenerate()}
-              disabled={busy || occupied || locked || !voicesConfigured || !selectedVoice || text.trim().length === 0}
+              disabled={
+                busy ||
+                occupied ||
+                locked ||
+                !voicesConfigured ||
+                (voiceMode === "preset" ? !selectedVoice : voiceDescription.trim().length === 0) ||
+                text.trim().length === 0
+              }
             >
               {generating ? (
                 <Loader2 aria-hidden data-icon="inline-start" className="animate-spin" />

@@ -14,6 +14,7 @@ MESSAGES = {
     "shot_grid_scene_not_sequence": "Hãy viết lại prompt phân cảnh theo dãy cảnh quay: 【Cảnh N｜cỡ cảnh】mô tả, mỗi khung một cảnh.",
     "shot_grid_author_failed": "AI không soạn được mô tả các khung. Hãy thử lại sau hoặc tự viết.",
     "shot_grid_generation_failed": "Tác vụ tư liệu tham chiếu đã dừng. Hãy tạo lại.",
+    "shot_grid_reference_budget_exceeded": "Tư liệu tham chiếu vượt giới hạn ảnh tham chiếu của mô hình video đích. Hãy giảm số ô lưới, bớt tài sản trong cảnh quay hoặc đổi mô hình.",
     "prompt_authoring_storyboard_missing": "Tập này chưa có phân cảnh. Hãy tạo phân cảnh AI từ bản Markdown hoặc tạo phân cảnh thủ công.",
     "story_plan_conflict": "Kế hoạch đã thay đổi ở nơi khác. Tải lại trước khi lưu.",
     "story_plan_invalid": "Bản ghi chưa đầy đủ hoặc tham chiếu không còn tồn tại. Kiểm tra tập, nhân vật và nội dung.",
@@ -71,8 +72,11 @@ MESSAGES = {
     "reference_prompt_preview_missing": "Đơn vị này chưa có nội dung",
     "prompt_preview_missing": "Phân cảnh này chưa có lời nhắc",
     "prompt_preview_invalid": "Không thể kết xuất lời nhắc, hãy kiểm tra định dạng",
+    "prompt_preview_dialogue_timing": "Có thể xem lời nhắc, nhưng cần sửa thời gian lời thoại trước khi tạo: {reason}",
+    "prompt_preview_storyboard_unconfirmed": "Tư liệu tham chiếu của phân cảnh này chưa được xác nhận hoặc đã mất hiệu lực do chia lại phân cảnh. Hãy tạo lại và xác nhận tư liệu tham chiếu trước khi tạo video",
     "prompt_preview_pending": "Lời nhắc của phân cảnh này đang chờ tạo: để Agent viết, hoặc tự điền trong trình soạn",
     "script_prompt_pending": "Lời nhắc của phân cảnh '{segment_id}' đang chờ tạo; hãy để Agent viết hoặc tự điền trước khi tạo",
+    "script_prompt_invalid": "Chưa thể tạo phân cảnh '{segment_id}': {reason}",
     "script_conversion_conflict": "Kịch bản chính thức đã bị bên khác sửa trong lúc chuyển đổi, lần này không ghi đè; hãy tải lại rồi thử lại",
     "scene_not_found": "Cảnh '{id}' không tồn tại",
     "segment_not_found": "Đoạn '{id}' không tồn tại",
@@ -144,7 +148,7 @@ MESSAGES = {
     "prompt_must_be_string_or_object": "prompt phải là chuỗi hoặc đối tượng",
     "prompt_text_empty": "prompt không được để trống",
     "storyboard_task_submitted": "Đã gửi tác vụ tạo phân cảnh cho '{segment_id}'",
-    "generate_storyboard_first": "Vui lòng tạo phân cảnh scene_{segment_id}.png trước",
+    "generate_storyboard_first": "Hãy tạo và xác nhận các khung K tư liệu tham chiếu cho {segment_id} trước",
     "video_route_is_reference_video": "Dự án này dùng chế độ video tham chiếu, không có bước tạo video từ phân cảnh; hãy tạo theo đơn vị video trong trình chỉnh sửa video tham chiếu",
     "invalid_storyboard_image_path": "Đoạn '{segment_id}' có tham chiếu ảnh phân cảnh không hợp lệ, vui lòng tạo lại phân cảnh",
     "invalid_end_frame_image_path": "Đoạn '{segment_id}' có tham chiếu ảnh khung hình cuối không hợp lệ, vui lòng chụp lại khung hình cuối",
@@ -296,6 +300,12 @@ MESSAGES = {
     "prompt_authoring_task_active": "Tập này đang có tác vụ viết prompt chưa hoàn tất. Hãy đợi tác vụ xong rồi gửi lại",
     "project_migration_retry_failed": "Nâng cấp dữ liệu vẫn chưa hoàn tất; cần sửa các tệp dự án trước",
     "prompt_authoring_refused": "Không thể gửi yêu cầu viết prompt: {reason}",
+    "prompt_authoring_unavailable_custom": "Dự án sáng tác tùy chỉnh dùng prompt tự viết, không dùng AI viết prompt",
+    "prompt_authoring_skill_unavailable": (
+        "Skill viết prompt phân cảnh không khả dụng. Kiểm tra .claude/skills/generate-script/references/writing-rules.md trong dự án"
+    ),
+    "agent_skill_unavailable": "Skill tài liệu tham chiếu không khả dụng. Kiểm tra tệp skill tương ứng trong dự án",
+    "agent_skill_not_found": "Không tìm thấy skill tài liệu tham chiếu: {skill}",
     "ad_script_overwrite_required": "Tạo lại sẽ thay thế toàn bộ kịch bản chính thức của tập này. Hãy xem danh sách mất mát, đồng ý ghi đè rồi thử lại",
     "ad_script_task_active": "Tập này đang có tác vụ tạo kịch bản chưa hoàn tất. Hãy đợi tác vụ xong rồi gửi lại",
     "ad_script_refused": "Không thể gửi yêu cầu tạo kịch bản bằng AI: {reason}",
@@ -775,9 +785,19 @@ MESSAGES = {
     "source_import_structure_failed": (
         "Kịch bản tạo ra không khớp định dạng tập của xưởng. Hãy thử lại hoặc điều chỉnh nguyên văn"
     ),
+    "source_import_quality_failed": (
+        "Kịch bản tạo ra chưa đạt chuẩn nhịp điệu Hongguo (xung đột 3 giây đầu, số nhịp, mật độ cao trào "
+        "hoặc độ dài nội dung). Hãy điều chỉnh nguyên văn hoặc thử lại"
+    ),
+    "source_import_model_timeout": "Mô hình văn bản không phản hồi kịp. Hãy kiểm tra kết nối của nhà cung cấp hoặc dùng mô hình phản hồi nhanh hơn",
+    "source_import_output_truncated": "Đầu ra của mô hình bị cắt (vượt giới hạn đầu ra). Hãy rút gọn nguyên văn hoặc dùng mô hình có giới hạn đầu ra cao hơn",
     "source_import_generation_failed": "Chuyển nguyên văn thành kịch bản thất bại, hãy thử lại sau",
+    "source_import_skill_unavailable": (
+        "Skill chuyển nguyên văn thành kịch bản không khả dụng. Kiểm tra .claude/skills/rewrite-source-episode/references/writing-rules.md trong dự án"
+    ),
     "text_backend_missing": "Hãy cấu hình mô hình văn bản trong Cài đặt → Nhà cung cấp trước",
     "story_planning_unavailable_source_import": "Dự án nhập nguyên văn không dùng phần lập kế hoạch câu chuyện",
+    "story_planning_unavailable_custom": "Dự án sáng tác tùy chỉnh không dùng phần lập kế hoạch câu chuyện",
     "presentation_unavailable": "Bản trình bày video đã chọn không khả dụng hoặc lời thuyết minh vượt quá giới hạn phương tiện",
     "project_config_invalid": "Cấu hình dự án không hợp lệ; hãy kiểm tra tham số và thử lại",
     "invalid_discovery_format": "Định dạng khám phá mô hình không được hỗ trợ: {discovery_format}",

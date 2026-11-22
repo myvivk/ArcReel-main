@@ -6,7 +6,11 @@ import logging
 
 from openai import AsyncOpenAI, BadRequestError
 
-from lib.backends.openai_shared import OPENAI_RETRYABLE_ERRORS, create_openai_client
+from lib.backends.openai_shared import (
+    OPENAI_NON_RETRYABLE_ERRORS,
+    OPENAI_RETRYABLE_ERRORS,
+    create_openai_client,
+)
 from lib.backends.providers import PROVIDER_DASHSCOPE, PROVIDER_OPENAI
 from lib.backends.text_backends.base import (
     TextCapability,
@@ -135,7 +139,12 @@ class OpenAITextBackend:
 
         return native
 
-    @with_retry_async(max_attempts=4, backoff_seconds=(2, 4, 8), retryable_errors=OPENAI_RETRYABLE_ERRORS)
+    @with_retry_async(
+        max_attempts=2,
+        backoff_seconds=(2, 4),
+        retryable_errors=OPENAI_RETRYABLE_ERRORS,
+        non_retryable_errors=OPENAI_NON_RETRYABLE_ERRORS,
+    )
     async def _generate_native(
         self, request: TextGenerationRequest, messages: list[dict]
     ) -> TextGenerationResult | None:
@@ -253,7 +262,12 @@ def _is_schema_error(exc: BaseException) -> bool:
     return any(kw in error_str for kw in _SCHEMA_ERROR_KEYWORDS)
 
 
-@with_retry_async(max_attempts=4, backoff_seconds=(2, 4, 8), retryable_errors=OPENAI_RETRYABLE_ERRORS)
+@with_retry_async(
+    max_attempts=2,
+    backoff_seconds=(2, 4),
+    retryable_errors=OPENAI_RETRYABLE_ERRORS,
+    non_retryable_errors=OPENAI_NON_RETRYABLE_ERRORS,
+)
 async def _instructor_fallback(
     client: AsyncOpenAI,
     model: str,

@@ -137,7 +137,7 @@ export interface EndpointDefinition {
 }
 
 /**
- * 节点绑定的语义键名录。视频端点用全部十二个，图像端点没有首尾帧与时间轴的五个。
+ * 节点绑定的语义键名录。视频端点用全部十三个，图像端点没有首尾帧、参考音频与时间轴的六个。
  * 与服务端 `packages/arcreel-market-core/src/arcreel_market_core/comfyui/bindings.py` 同名同序。
  */
 export const COMFYUI_VIDEO_BINDING_KEYS = [
@@ -146,6 +146,7 @@ export const COMFYUI_VIDEO_BINDING_KEYS = [
   "start_image",
   "end_image",
   "reference_images",
+  "reference_audios",
   "width",
   "height",
   "frames",
@@ -155,7 +156,12 @@ export const COMFYUI_VIDEO_BINDING_KEYS = [
   "output",
 ] as const;
 
-export type ComfyuiBindingKey = (typeof COMFYUI_VIDEO_BINDING_KEYS)[number];
+/** 音频端点可用的语义键：待合成文本、音色描述、语种与产物。 */
+export const COMFYUI_AUDIO_BINDING_KEYS = ["text", "voice", "language", "output"] as const;
+
+export type ComfyuiBindingKey =
+  | (typeof COMFYUI_VIDEO_BINDING_KEYS)[number]
+  | (typeof COMFYUI_AUDIO_BINDING_KEYS)[number];
 
 export const COMFYUI_IMAGE_BINDING_KEYS: readonly ComfyuiBindingKey[] = [
   "prompt",
@@ -167,11 +173,17 @@ export const COMFYUI_IMAGE_BINDING_KEYS: readonly ComfyuiBindingKey[] = [
   "output",
 ];
 
-/** 两种媒体类型都必须绑定的语义键：没有提示词无从下笔，没有产物取不到成片。 */
-export const COMFYUI_REQUIRED_BINDING_KEYS: readonly ComfyuiBindingKey[] = ["prompt", "output"];
+/** 一份 ComfyUI workflow 产出图像、视频还是音频。 */
+export type ComfyuiMediaType = "image" | "video" | "audio";
 
-/** 一份 ComfyUI workflow 产出图像还是视频。 */
-export type ComfyuiMediaType = "image" | "video";
+/** 各媒体类型都必须绑定的语义键：没有提示词/文本无从下笔，没有产物取不到成品。 */
+export const COMFYUI_REQUIRED_BINDING_KEYS_BY_MEDIA_TYPE: Readonly<
+  Record<ComfyuiMediaType, readonly ComfyuiBindingKey[]>
+> = {
+  image: ["prompt", "output"],
+  video: ["prompt", "output"],
+  audio: ["text", "output"],
+};
 
 /** 一条节点绑定指向的读图节点接到谁的哪个入口；张数少于格子数时据此改图。 */
 export interface ComfyuiConsumerTarget {

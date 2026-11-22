@@ -5,6 +5,7 @@ from lib.backends.audio_backends.base import (
     AudioCapability,
     AudioSynthesisRequest,
     AudioSynthesisResult,
+    VoiceMode,
     VoiceOption,
 )
 from lib.backends.audio_backends.registry import create_backend, get_registered_backends, register_backend
@@ -14,6 +15,7 @@ __all__ = [
     "AudioCapability",
     "AudioSynthesisRequest",
     "AudioSynthesisResult",
+    "VoiceMode",
     "VoiceOption",
     "create_backend",
     "get_registered_backends",

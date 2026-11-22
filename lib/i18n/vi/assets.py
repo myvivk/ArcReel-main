@@ -44,4 +44,8 @@ MESSAGES = {
     "voice_label_dashscope_bella": "Bella — Giọng bé gái đáng yêu",
     "voice_label_dashscope_eldric_sage": "Eldric Sage — Bậc trưởng lão thông thái (nam)",
     "voice_label_dashscope_vincent": "Vincent — Giọng khàn, dày dạn kinh nghiệm (nam)",
+    "voice_label_runninghub_male_deep": "Nam trung niên — Trầm, khàn, chậm rãi",
+    "voice_label_runninghub_female_soft": "Nữ trẻ — Dịu dàng, tự nhiên",
+    "voice_label_runninghub_male_bright": "Nam trẻ — Sáng rõ",
+    "voice_label_runninghub_narrator": "Dẫn chuyện phim tài liệu — Điềm tĩnh, trung tính",
 }

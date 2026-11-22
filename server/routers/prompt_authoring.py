@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from lib.infra.api_errors import ConflictError, UnprocessableError
 from lib.project.project_manager import get_project_manager
+from lib.project.project_schema import resolve_creation_mode
 from lib.script.prompt_authoring_scope import prompt_overwrite_with_text
 from server.agent_toolset.envelope import json_value
 from server.auth import CurrentUser
@@ -107,6 +108,9 @@ async def author_prompts(
     ``prompt_overwrite`` 列出将被覆盖的条目与字段、渲染好的 ``text`` 和认可令牌 ``revision``，不提交任务。
     """
     pm = get_project_manager()
+    project = await asyncio.to_thread(pm.load_project, project_name)
+    if resolve_creation_mode(project) == "custom":
+        raise UnprocessableError("prompt_authoring_unavailable_custom")
     await asyncio.to_thread(
         save_episode_instructions,
         pm,

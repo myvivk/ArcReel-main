@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { cn } from "cn";
 import type { Utterance, UtteranceKind } from "@/types";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -42,8 +43,8 @@ function nextKey(keys: string[]): string {
  *  speaker; voiceover→dialogue opens an empty speaker for the author to fill. */
 function flipKind(u: Utterance): Utterance {
   return u.kind === "dialogue"
-    ? { kind: "voiceover", speaker: null, text: u.text }
-    : { kind: "dialogue", speaker: "", text: u.text };
+    ? { ...u, kind: "voiceover", speaker: null }
+    : { ...u, kind: "dialogue", speaker: "" };
 }
 
 interface UtteranceRowProps {
@@ -74,6 +75,7 @@ function UtteranceRow({
 }: UtteranceRowProps) {
   const { t } = useTranslation("dashboard");
   const isDialogue = value.kind === "dialogue";
+  const offScreen = value.off_screen === true;
   const speaker = isDialogue ? value.speaker : "";
   const speakerMissing = isDialogue && !speaker.trim();
 
@@ -114,13 +116,14 @@ function UtteranceRow({
               value={speaker}
               list={speakerListId}
               disabled={disabled}
-              onChange={(e) => onUpdate({ kind: "dialogue", speaker: e.target.value, text: value.text })}
+              onChange={(e) => onUpdate({ ...value, speaker: e.target.value })}
               placeholder={t("speaker_placeholder")}
               aria-label={t("speaker_placeholder")}
               aria-invalid={speakerMissing}
               className="w-28"
             />
           )}
+          {offScreen && <Badge variant="secondary">{t("utterance_off_screen")}</Badge>}
 
           <span className="flex-1" />
 
@@ -148,10 +151,7 @@ function UtteranceRow({
         <Textarea
           value={value.text}
           disabled={disabled}
-          onChange={(e) => {
-            const text = e.target.value;
-            onUpdate(isDialogue ? { kind: "dialogue", speaker, text } : { kind: "voiceover", speaker: null, text });
-          }}
+          onChange={(e) => onUpdate({ ...value, text: e.target.value })}
           placeholder={isDialogue ? t("utterance_dialogue_placeholder") : t("utterance_voiceover_placeholder")}
           aria-label={isDialogue ? t("utterance_kind_dialogue") : t("utterance_kind_voiceover")}
           className="min-h-8"

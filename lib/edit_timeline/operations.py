@@ -52,9 +52,17 @@ MIN_BGM_MICROSECONDS = 1_000_000
 """BGM 片段截取后至少保留的时长。"""
 
 
-def default_source_volume(speech_mode: SpeechMode | None) -> float:
-    """新建剪辑片段未指定原声音量时，按视频单元的发声归属取默认值。"""
-    return VOICEOVER_SOURCE_VOLUME if speech_mode is SpeechMode.NARRATOR_VOICEOVER else DEFAULT_SOURCE_VOLUME
+def default_source_volume(speech_mode: SpeechMode | None, *, video_carries_narration: bool = False) -> float:
+    """新建剪辑片段未指定原声音量时，按视频单元的发声归属取默认值。
+
+    压低只适用于「旁白要另外叠一条音轨、原声轨里只有环境声」的单元：整段旁白且视频本身不念
+    旁白。其余情形原声轨里就有人声——台词、或已由视频念出的旁白——压低会把人声一起压掉。
+
+    ``video_carries_narration`` 为真时该单元的旁白已在视频原生音轨里，默认保持原音量。
+    """
+    if speech_mode is SpeechMode.NARRATOR_VOICEOVER and not video_carries_narration:
+        return VOICEOVER_SOURCE_VOLUME
+    return DEFAULT_SOURCE_VOLUME
 
 
 class _Operation(BaseModel):
@@ -433,7 +441,14 @@ class _Batch:
             source_volume=(
                 self._volume(index, None, operation.source_volume)
                 if operation.source_volume is not None
-                else default_source_volume(unit.speech_mode)
+                else default_source_volume(
+                    unit.speech_mode,
+                    video_carries_narration=(
+                        media.video_carries_narration
+                        if (media := self.sources.media.get(unit.unit_id)) is not None
+                        else False
+                    ),
+                )
             ),
             hold_us=self._hold(index, None, operation.hold),
             carries_narration=not any(item.carries_narration for item in self.clips if item.unit_id == unit.unit_id),
@@ -451,13 +466,13 @@ class _Batch:
         position = self._position(index, operation.clip)
         unit_id = self.clips[position].unit_id
         unit = self.sources.unit(unit_id)
-        if unit is None or unit.speech_mode is not SpeechMode.NARRATOR_VOICEOVER:
+        if unit is None or not unit.has_narrator:
             raise _invalid(
                 index,
-                f"视频单元 {unit_id} 不是脚本里的画外音单位，没有旁白可挂",
+                f"视频单元 {unit_id} 没有旁白文本，没有旁白可挂",
                 clip_id=operation.clip,
                 field="clip",
-                allowed="画外音单位的剪辑片段",
+                allowed="含旁白的视频单元的剪辑片段",
             )
         for other, clip in enumerate(self.clips):
             if clip.unit_id == unit_id and other != position:

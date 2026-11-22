@@ -3,7 +3,7 @@ import { useLocation } from "wouter";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
 import { API } from "@/api";
-import { ROUTE_APP_PROJECTS, episodeSourceViewPath } from "@/app-routes";
+import { ROUTE_APP_PROJECTS, customStudioPath, episodeSourceViewPath } from "@/app-routes";
 import { useProjectsStore } from "@/stores/projects-store";
 import { useAppStore } from "@/stores/app-store";
 import { DEFAULT_TEMPLATE_ID } from "@/data/style-templates";
@@ -257,10 +257,13 @@ export function CreateProjectModal() {
 
       setShowCreateModal(false);
       // 导入原文项目创建时服务端已建好第 1 集：直接落到它的剧本页粘贴原文。
+      // 自定义创作同样已建好第 1 集与空白剧本：直接落到固定工作台手写分镜。
       // AI 原创保持落项目概览，行为不变。
       const firstEpisode = resp.first_episode;
       if (basics.creationMode === "source_import" && firstEpisode != null) {
         navigate(`${ROUTE_APP_PROJECTS}/${encodeURIComponent(resp.name)}${episodeSourceViewPath(firstEpisode)}`);
+      } else if (basics.creationMode === "custom") {
+        navigate(`${ROUTE_APP_PROJECTS}/${encodeURIComponent(resp.name)}${customStudioPath()}`);
       } else {
         navigate(`/app/projects/${resp.name}`);
       }

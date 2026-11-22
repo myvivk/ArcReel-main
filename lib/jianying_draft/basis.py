@@ -22,7 +22,6 @@ from lib.infra.content_digest import canonical_json_bytes, prefixed
 from lib.speech.narration_config import project_narration_delivery
 from lib.speech.narration_delivery import POST_PRODUCTION, USE_TTS
 from lib.speech.speech_artifact_provenance import RenditionVariant
-from lib.speech.speech_composition import SpeechMode
 
 JIANYING_DRAFT_BASIS_KIND = "artifact-jianying-draft"
 JIANYING_DRAFT_BASIS_VERSION = 1
@@ -63,10 +62,19 @@ def draft_unit_ids(content: EditTimelineContent, script_unit_ids: Iterable[str])
 
 
 def effective_unit_variant(
-    narration: DraftNarration, speech_mode: SpeechMode | None, *, has_narration_audio: bool
+    narration: DraftNarration,
+    has_narrator: bool,
+    *,
+    has_narration_audio: bool,
+    video_carries_narration: bool = False,
 ) -> RenditionVariant:
-    """视频单元实际取用的呈现版本：带旁白版本只作用于已有旁白配音的画外音单元，其余单元保持不带旁白。"""
-    if narration == WITH_NARRATION and speech_mode is SpeechMode.NARRATOR_VOICEOVER and has_narration_audio:
+    """视频单元实际取用的呈现版本：带旁白版本只作用于还需要独立旁白音的含旁白单元。
+
+    ``has_narrator`` 只看「这一单元有没有旁白文本」，不看整段的发声归属：台词与画外音并存的
+    单元同样要处理旁白。``video_carries_narration`` 为真时旁白已由视频原生音轨交付，即使项目里
+    还留着旧的 TTS 音轨也不再叠加——两条旁白同时响是重复。
+    """
+    if narration == WITH_NARRATION and has_narrator and has_narration_audio and not video_carries_narration:
         return USE_TTS
     return POST_PRODUCTION
 

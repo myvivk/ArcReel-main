@@ -96,6 +96,7 @@ GENERATION_INPUT_FAILURE_CODES: frozenset[str] = frozenset(
         "reference_asset_missing",
         "reference_asset_unregistered",
         "script_prompt_pending",
+        "script_prompt_invalid",
     }
 )
 

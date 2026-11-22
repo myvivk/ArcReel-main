@@ -2,12 +2,16 @@
 
 分数是评测，不是新的硬闸：真正的阻断仍由 ``lint_shot_prompt`` / ``handoff_problem`` 决定。
 同一份失败原因在这里同时生成 finding、建议与 defect，供只读面板展示。
+
+两种格式分别评测：``【镜头N】`` 旧格式走本模块的六维口径；``0-4秒：…`` 时间段格式走
+``prompt_quality_review.review_timed_prompt`` 的八维口径（含动作密度、可行性与首尾帧）。
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 
+from lib.script.prompt_quality_review import review_timed_prompt, timed_segments
 from lib.script.shot_prompt_standard import (
     BLOCK_MIN_CHARS,
     block_diagnostics,
@@ -37,11 +41,31 @@ def review_storyboard_prompt(
     registered_names: Collection[str],
     character_names: Collection[str],
     registered_props: Collection[str],
+    scene_names: Collection[str] = (),
     previous_text: str | None = None,
+    has_dialogue: bool = False,
+    cast_names: Collection[str] = (),
+    prop_descriptions: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
-    """给一条分镜提示词打分；返回总评分、六维明细、缺陷与建议。"""
+    """给一条分镜提示词打分；时间段格式返回八维，旧格式返回六维。
+
+    ``has_dialogue`` 透传给八维评测：有台词的镜头按每段一个主动作加一个反应收紧预算。
+    """
 
     blocks = shot_blocks(scene_text)
+    if not blocks and timed_segments(scene_text):
+        return review_timed_prompt(
+            scene_text,
+            duration_seconds=duration_seconds,
+            registered_names=registered_names,
+            character_names=character_names,
+            registered_props=registered_props,
+            scene_names=scene_names,
+            previous_text=previous_text,
+            has_dialogue=has_dialogue,
+            cast_names=cast_names,
+            prop_descriptions=prop_descriptions,
+        )
     if not blocks:
         return {
             "score": 0,

@@ -116,7 +116,7 @@ def build_workflow(
     media_type = "image" if definition.get("media_type") == "image" else "video"
 
     dropped = _apply_media(workflow, bindings, media or MediaInputs(), load_inference_rules(media_type))
-    _apply_reference_audios(workflow, (media or MediaInputs()).reference_audios)
+    _apply_reference_audios(workflow, reference_audio_targets(definition), (media or MediaInputs()).reference_audios)
 
     body, avoid_text = split_avoid_lines(prompt)
     _write_all(workflow, _targets(bindings.get("prompt")), body)
@@ -357,13 +357,13 @@ def _write_seed(
 # ---------------------------------------------------------------- 改图
 
 
-def reference_audio_targets(workflow: Mapping[str, Any]) -> tuple[dict[str, str], ...]:
-    """workflow 里接到 ``ref_audios.ref_audio_N`` 的 LoadAudio 节点，按 N 排序。
+def reference_audio_slots(workflow: Mapping[str, Any]) -> dict[str, int]:
+    """workflow 里接到 ``ref_audios.ref_audio_N`` 的 LoadAudio 节点 → 槽位序号 N。
 
-    ComfyUI 端点的音频槽位没有独立的绑定语义键：它们是模型节点的 autogrow 输入，接的是
-    ``LoadAudio``。按 consumer 的入口名识别，避免把 BGM / 其他音频节点误当参考音频。
+    槽位是模型节点的 autogrow 输入，接的是 ``LoadAudio``。按 consumer 的入口名识别，避免把
+    BGM / 驱动音频一类节点误当参考音频；序号由入口名决定，与节点 id 无关。
     """
-    slots: dict[int, dict[str, str]] = {}
+    slots: dict[str, int] = {}
     for consumer in workflow.values():
         if not isinstance(consumer, Mapping):
             continue
@@ -382,13 +382,33 @@ def reference_audio_targets(workflow: Mapping[str, Any]) -> tuple[dict[str, str]
             node = workflow.get(node_id)
             if not isinstance(node, Mapping) or node.get("class_type") != "LoadAudio":
                 continue
-            slots[int(suffix)] = {"node": node_id, "input": "audio"}
-    return tuple(slots[index] for index in sorted(slots))
+            slots[node_id] = int(suffix)
+    return slots
 
 
-def _apply_reference_audios(workflow: dict[str, Any], values: Sequence[str]) -> None:
+def reference_audio_targets(definition: Mapping[str, Any]) -> tuple[dict[str, str], ...]:
+    """本次要填的参考音频槽位，按槽位序号 N 排序。
+
+    定义里有 ``reference_audios`` 绑定时只认绑定的那几个节点（空列表即这份 workflow 不接收
+    参考音频）；键缺失表示从未推断过，沿用全部 ``ref_audios.ref_audio_N`` 槽位——存量端点不会
+    因为新增这个绑定键而突然丢掉音频。槽位顺序始终取自 workflow，绑定条目的次序不承载语义。
+    """
+    workflow = definition.get("workflow") or {}
+    slots = reference_audio_slots(workflow)
+    bindings = definition.get("bindings")
+    if isinstance(bindings, Mapping) and "reference_audios" in bindings:
+        bound = {str(target.get("node")) for target in _targets(bindings.get("reference_audios"))}
+    else:
+        bound = set(slots)
+    ordered = sorted((node_id for node_id in slots if node_id in bound), key=lambda node_id: slots[node_id])
+    return tuple({"node": node_id, "input": "audio"} for node_id in ordered)
+
+
+def _apply_reference_audios(
+    workflow: dict[str, Any], targets: Sequence[Mapping[str, Any]], values: Sequence[str]
+) -> None:
     """把上传后的参考音频引用名按槽位顺序写进 LoadAudio；缺的槽保持 workflow 字面值。"""
-    for target, value in zip(reference_audio_targets(workflow), values, strict=False):
+    for target, value in zip(targets, values, strict=False):
         _write_one(workflow, target, value)
 
 

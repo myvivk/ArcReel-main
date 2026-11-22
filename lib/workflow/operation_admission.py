@@ -129,17 +129,19 @@ def admit_shot_grids(
     """参考素材（单分镜宫格）：分镜图项目里，正式脚本在位且有分镜缺参考素材。
 
     与「分镜图」行同一把尺子：没有正式脚本就无从谈产物；一个都不缺时这条操作无事可做。
-    机械分镜后仍有分镜缺提示词时先拒绝：参考素材消费的是 ``image_prompt``，待编写条目
-    还没到能生成参考素材的时候。
+    机械分镜后仍有分镜缺提示词时，只要还有一个缺参考素材的分镜提示词已就绪就放行：
+    规划按目标跳过未就绪的条目，不再用整集的全有全无挡住单镜。所有缺参考素材的分镜
+    都还缺提示词时才拒绝——那时这条操作确实没有可生成的目标。
     """
     if content_mode != "drama" or generation_mode != "storyboard":
         return NOT_APPLICABLE
     if not formal_script:
         return _refused(AdmissionReason.FORMAL_SCRIPT_MISSING)
-    if pending_prompt_ids:
-        return _refused(AdmissionReason.STORYBOARD_PROMPT_PENDING)
     if not missing_ids:
         return _refused(AdmissionReason.NO_MISSING_SHOT_GRID)
+    pending = set(pending_prompt_ids)
+    if all(unit_id in pending for unit_id in missing_ids):
+        return _refused(AdmissionReason.STORYBOARD_PROMPT_PENDING)
     return ADMITTED
 
 

@@ -13,7 +13,12 @@ from lib.agent.agent_profile import agent_profile_dir
 
 class _EpisodeValidator(Protocol):
     def validate(
-        self, text: str, prev_texts: Sequence[str], profile: str, bible: str | None
+        self,
+        text: str,
+        prev_texts: Sequence[str],
+        profile: str,
+        bible: str | None,
+        net_range: tuple[int, int] | None = None,
     ) -> tuple[list[str], list[str], int]: ...
 
 
@@ -62,11 +67,21 @@ def _issues(failures: list[str], warnings: list[str]) -> list[QualityIssue]:
 
 
 def check_episode(
-    markdown: str, *, bible: str | None = None, profile: str = "auto", previous: Sequence[str] = ()
+    markdown: str,
+    *,
+    bible: str | None = None,
+    profile: str = "auto",
+    previous: Sequence[str] = (),
+    net_range: tuple[int, int] | None = None,
 ) -> list[QualityIssue]:
-    """执行 E1–E14 全部机检；FAIL 拒绝入库，WARN 保留供复核。"""
+    """执行 E1–E14 全部机检；FAIL 拒绝入库，WARN 保留供复核。
+
+    ``net_range`` 覆盖 E1 的正文净字数区间。导入原文按单集目标时长推导自己的区间
+    （2 秒/拍与大量动作行使工厂档位的 350~500 无法同时成立）；``None`` 时沿用机检脚本
+    自带的档位区间，短剧工厂交付链路不受影响。
+    """
     validator = cast(_EpisodeValidator, _load_validator("validate_episode"))
-    failures, warnings, _ = validator.validate(markdown, previous, profile, bible)
+    failures, warnings, _ = validator.validate(markdown, previous, profile, bible, net_range=net_range)
     return _issues(failures, warnings)
 
 

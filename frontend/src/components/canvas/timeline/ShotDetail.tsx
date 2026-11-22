@@ -20,7 +20,6 @@ import { ReviewPanel } from "./ReviewPanel";
 import { MentionTextarea } from "@/components/shared/mentions/MentionTextarea";
 import { buildMentionCandidates, SHOT_MENTION_KINDS } from "@/components/shared/mentions/mention-candidates";
 import { MediaCard } from "./MediaCard";
-import { EndFrameRow } from "./EndFrameRow";
 import { NotesDrawer } from "./NotesDrawer";
 import { StatusBadge, statusFromAssets } from "./StatusBadge";
 import { SegmentBreakToggle } from "./SegmentBreakToggle";
@@ -330,6 +329,17 @@ function ShotDetailContent({
   const status = statusFromAssets(segment.generated_assets?.status);
   const segCost = useCostStore((state) => state.getSegmentCost(segmentId));
   const assets = segment.generated_assets;
+  // confirm 把宫格绑定写在 generated_assets.shot_grid 下；storyboard_image 指向合成图或切图时，
+  // 参考素材区按 K 帧显示，指向自定义生图时仍按自定义图显示。
+  const gridBinding = assets?.shot_grid;
+  const gridPaths = new Set(
+    [gridBinding?.composite_path, ...(gridBinding?.cell_paths ?? [])].filter(
+      (path): path is string => typeof path === "string" && path.length > 0,
+    ),
+  );
+  const usesGrid = assets?.storyboard_image
+    ? gridPaths.has(assets.storyboard_image)
+    : Boolean(gridBinding?.grid_id || assets?.grid_id);
 
   const source = useMemo(() => shotFieldsOf(segment, contentMode), [segment, contentMode]);
   const save = useCallback(async (value: ShotFields, saved: ShotFields) => {
@@ -426,24 +436,19 @@ function ShotDetailContent({
   const [plan, setPlan] = useState<ShotGridPlan | null>(null);
   const [videoDialogOpen, setVideoDialogOpen] = useState(false);
   const [materialsBusy, setMaterialsBusy] = useState(false);
-  /** 参考素材确认状态切换后项目快照刷新失败：视频入口要等刷新成功再放行。 */
-  const [needsRefresh, setNeedsRefresh] = useState(false);
   const [restoringMedia, setRestoringMedia] = useState(false);
   const [uploadingVideo, setUploadingVideo] = useState(false);
-  const [endFrameSubmitting, setEndFrameSubmitting] = useState(false);
   const editingBlocked = readOnly || saving || materialsBusy;
-  const materials = plan && ["completed", "confirmed"].includes(plan.status)
-    ? plan.cells.filter((cell) => cell.image_path)
-    : [];
-  const hasConfirmedMaterials = plan?.status === "confirmed" && materials.length > 0;
   const gridBusy = () =>
     isScriptFileBusy("shot_grid", scriptFile, projectName);
   const generateLabel = dirty ? t("common:save_and_generate") : undefined;
   const savingHint = saving ? t("common:save_status_saving") : undefined;
-  const videoDisabled =
-    editingBlocked || refreshPending || needsRefresh || !!generatingVideo || !hasConfirmedMaterials;
+  // 视频输入固定为资产图 + 分镜提示词 + 已确认 K 帧：参考素材未确认时先在这里拦住入口，
+  // 服务端准入仍会给出同一结论。
+  const materialsUnconfirmed = plan?.status !== "confirmed";
+  const videoDisabled = editingBlocked || refreshPending || !!generatingVideo || materialsUnconfirmed;
   const handleVideoUpload = async (file: File) => {
-    if (!scriptFile || uploadingVideo || restoringMedia || isResourceBusy("video", projectName, segmentId) || gridBusy()) return;
+    if (!scriptFile || uploadingVideo || restoringMedia || isResourceBusy("video", projectName, segmentId)) return;
     setUploadingVideo(true);
     try {
       const result = await API.uploadShotMedia(projectName, scriptFile, segmentId, "video", file);
@@ -459,7 +464,7 @@ function ShotDetailContent({
   };
 
   const generateVideo = () => {
-    if (!onGenerateVideo || videoDisabled || isResourceBusy("video", projectName, segmentId) || gridBusy()) return;
+    if (!onGenerateVideo || videoDisabled || isResourceBusy("video", projectName, segmentId)) return;
     if (contentMode !== "drama" || !scriptFile) {
       void unit.saveAndGenerate(() => onGenerateVideo(segmentId));
       return;
@@ -633,6 +638,9 @@ function ShotDetailContent({
           scriptFile={scriptFile}
           episode={episode}
           shotId={segmentId}
+          imagePrompt={fields.image_prompt}
+          storyboardImagePath={segment.generated_assets?.storyboard_image ?? null}
+          usesGrid={usesGrid}
           aspectRatio={aspectRatio}
           readOnly={readOnly}
           disabled={saving || refreshPending || !!generatingStoryboard || !!generatingVideo}
@@ -640,7 +648,6 @@ function ShotDetailContent({
           beforeGenerate={prepareGeneration}
           onPlanChange={setPlan}
           onBusyChange={setMaterialsBusy}
-          onNeedsRefreshChange={setNeedsRefresh}
         />
         <ReviewPanel
           kind="reference"
@@ -648,28 +655,17 @@ function ShotDetailContent({
           episode={episode}
           shotId={segmentId}
           revision={`${plan?.id ?? ""}:${plan?.status ?? ""}:${plan?.cells?.length ?? 0}`}
+          scriptFile={scriptFile}
         />
       </ShotGroup>
     </>
   );
 
-  const videoDisabledHint = !hasConfirmedMaterials ? t("shot_materials_unavailable") : savingHint;
+  const videoDisabledHint = savingHint ?? (
+    materialsUnconfirmed ? t("shot_video_needs_confirmed_materials") : undefined
+  );
   const videoMedia = (
     <>
-      {scriptFile && onGenerateVideo ? (
-        <EndFrameRow
-          projectName={projectName}
-          segmentId={segmentId}
-          scriptFile={scriptFile}
-          contentMode={contentMode}
-          aspectRatio={aspectRatio}
-          endFramePath={segment.end_frame_image ?? null}
-          readOnly={readOnly}
-          onSubmittingChange={setEndFrameSubmitting}
-          videoUploadBusy={uploadingVideo}
-          shotSaving={saving}
-        />
-      ) : null}
       <MediaCard
         kind="video"
         projectName={projectName}
@@ -685,11 +681,10 @@ function ShotDetailContent({
         generateLabel={generateLabel}
         restoring={restoringMedia}
         onRestoringChange={setRestoringMedia}
-        checkBusy={() => uploadingVideo || saving || endFrameSubmitting || gridBusy()}
+        checkBusy={() => uploadingVideo || saving || gridBusy()}
         onRestore={onRestoreVideo}
         onUpload={scriptFile && !readOnly ? handleVideoUpload : undefined}
         uploading={uploadingVideo}
-        uploadDisabled={endFrameSubmitting}
       />
       <div className="mt-4">
         <ReviewPanel

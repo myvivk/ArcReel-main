@@ -52,6 +52,15 @@ def timeline_render_fingerprint(content: EditTimelineContent) -> str:
     payload = content.model_dump(mode="json")
     for clip in payload["clips"]:
         clip.pop("reason", None)
+        for key in (
+            "source_fade_in_us",
+            "source_fade_out_us",
+            "source_audio_lead_us",
+            "source_audio_tail_us",
+            "reframe",
+        ):
+            if not clip.get(key):
+                clip.pop(key, None)
     return prefixed(hashlib.sha256(canonical_json_bytes(payload, allow_nan=False)).hexdigest())
 
 

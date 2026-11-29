@@ -9,10 +9,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from lib.db.base import DEFAULT_USER_ID
 from lib.episode.episode_paths import episode_script_filename
-from lib.generation.generation_queue import get_generation_queue
-from lib.generation.generation_queue_client import wait_for_task
 from lib.infra.async_thread import run_sync_transaction
 from lib.infra.content_digest import canonical_json_digest
 from lib.project.project_manager import ProjectManager, ScriptWriteConflict
@@ -29,7 +26,6 @@ from lib.script.short_drama_import import (
     build_mechanical_scenes,
     fill_utterance_metadata,
     parse_short_drama_episode,
-    unregistered_handled_props,
 )
 from lib.script.short_drama_source import (
     ShortDramaSourceConflict,
@@ -38,11 +34,6 @@ from lib.script.short_drama_source import (
 )
 from server.agent_runtime.tool_progress import (
     ProgressReporter,
-)
-from server.services.admission.asset_sheet_batch import (
-    AssetSheetScope,
-    load_asset_sheet_batch_plan,
-    submit_asset_sheet_batch,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,39 +136,6 @@ def _load_current_script(projects: ProjectManager, project_name: str, episode: i
         return None
 
 
-async def _generate_auto_prop_sheets(project_name: str, projects: ProjectManager, names: Sequence[str]) -> None:
-    """为自动登记的道具生成白底资产图，并等到任务终态。
-
-    资产图是分镜/宫格参考图的必要输入；只登记不生成，下一步仍会在参考图准入被拦。
-    这里复用资产图批量服务与队列等待，不另造生图路径。
-    """
-
-    if not names:
-        return
-    queue = get_generation_queue()
-    _, plan = await load_asset_sheet_batch_plan(
-        projects,
-        queue,
-        project_name=project_name,
-        scope=AssetSheetScope(asset_type="prop", names=tuple(names)),
-        user_id=DEFAULT_USER_ID,
-    )
-    if not plan.target_ids:
-        return
-    _, enqueued = await submit_asset_sheet_batch(
-        plan,
-        project_name=project_name,
-        queue=queue,
-        source="webui",
-        user_id=DEFAULT_USER_ID,
-    )
-    for item in enqueued:
-        task = await wait_for_task(item.task_id, queue=queue)
-        if task.get("status") != "succeeded":
-            reason = task.get("error_message") or task.get("error") or item.task_id
-            raise ShortDramaWorkflowError("short_drama_assets_not_ready", f"自动生成道具资产图失败：{reason}")
-
-
 def _storyboard_pending_ids(script: Mapping[str, Any]) -> list[str]:
     """结构落盘后仍缺分镜提示词的条目 id，按脚本顺序。"""
     pending: list[str] = []
@@ -192,9 +150,14 @@ def _storyboard_pending_ids(script: Mapping[str, Any]) -> list[str]:
     return pending
 
 
-def _scene_prompt_key(scene: Mapping[str, Any]) -> tuple[str, int]:
-    """结构指纹：原文锚 + 时长都相同才允许沿用已有提示词。"""
-    return str(scene.get("source_text") or ""), int(scene.get("duration_seconds") or 0)
+def _scene_prompt_key(scene: Mapping[str, Any]) -> tuple[str, int, str]:
+    """视觉层仅在原文、时长、参考资产与口播归属都一致时复用。"""
+    structure = {field: scene.get(field) or [] for field in ("characters_in_scene", "scenes", "props", "utterances")}
+    return (
+        str(scene.get("source_text") or ""),
+        int(scene.get("duration_seconds") or 0),
+        canonical_json_digest(structure),
+    )
 
 
 def _preserve_unchanged_scenes(
@@ -205,10 +168,10 @@ def _preserve_unchanged_scenes(
 ) -> None:
     """重切后整体沿用结构未变的分镜（含提示词、媒体绑定与手改）；点名分镜回到待编写。
 
-    判据是「原文锚 + 时长」：两者都相同即同一段 beat，结构必然一致，直接保留旧条目；
+    判据是原文锚、时长、资产引用与口播归属都一致，才保留旧条目；
     结构变了的分镜用新条目，不把对不上结构的提示词或媒体绑定带过来。
     """
-    preserved: dict[tuple[str, int], dict[str, Any]] = {}
+    preserved: dict[tuple[str, int, str], dict[str, Any]] = {}
     for scene in existing.get("scenes") or []:
         if isinstance(scene, Mapping):
             preserved[_scene_prompt_key(scene)] = dict(scene)
@@ -283,29 +246,6 @@ async def import_short_drama_episode(
         beats = beat_catalog(parsed)
         if not beats:
             raise ShortDramaWorkflowError("short_drama_ai_planning_failed", "源稿没有可分镜的动作或台词")
-        auto_props = unregistered_handled_props(project, markdown, parsed=parsed)
-        if auto_props:
-            try:
-                await asyncio.to_thread(
-                    projects.add_props_batch,
-                    project_name,
-                    {
-                        name: {
-                            "description": (f"源稿动作里被手持/交接的道具「{name}」。外观以分镜描述与后续资产图为准。")
-                        }
-                        for name in auto_props
-                    },
-                )
-            except ValueError as exc:
-                raise ShortDramaWorkflowError("short_drama_assets_not_ready", f"自动登记道具失败：{exc}") from exc
-            project = await asyncio.to_thread(projects.load_project, project_name)
-            try:
-                await _generate_auto_prop_sheets(project_name, projects, auto_props)
-            except ShortDramaWorkflowError:
-                raise
-            except Exception as exc:
-                raise ShortDramaWorkflowError("short_drama_assets_not_ready", f"自动生成道具资产图失败：{exc}") from exc
-            project = await asyncio.to_thread(projects.load_project, project_name)
         missing_assets = assets_missing_description(project, markdown)
         if missing_assets:
             raise ShortDramaWorkflowError(

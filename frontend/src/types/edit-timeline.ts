@@ -60,7 +60,25 @@ export interface EditClip {
   /** current 视频全长；没有可用视频时为 null。 */
   source_duration: number | null;
   trim: EditClipTrim | null;
+  reframe?: {
+    source_in: number;
+    source_out: number;
+    zoom: number;
+    x: number;
+    y: number;
+    basis_version: number;
+  } | null;
   source_volume: number;
+  source_fade_in?: number;
+  source_fade_out?: number;
+  source_audio?: {
+    start: number;
+    end: number;
+    source_in: number;
+    source_out: number;
+    fade_in: number;
+    fade_out: number;
+  } | null;
   hold: number;
   carries_narration: boolean;
   narration: EditClipNarration | null;

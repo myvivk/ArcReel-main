@@ -3,3 +3,4 @@
 浅色或白色服装必须通过柔和的中性边缘层次与白色背景区分，禁止黑色描边、灰色背景和彩色轮廓光。保留电影级人物材质、皮肤和服装细节，但禁止环境艺术、体积光、戏剧聚光灯、强轮廓光、浓郁景深、低调照明或电影化背景。使用 sharp focus 和 deep focus，确保所有面板清晰。白底要求优先于所有画风、材质和电影质感要求。
 
 Maintain cinematic-quality facial details, hair strands and fabric materials, but do not use cinematic environmental lighting. Preserve clear separation between the character and the white background using subtle neutral edge definition and soft high-key lighting, without dark outlines or colored rim light.
+人物基础设定图默认双手自然放松，不持杯子、笔、武器或其他独立道具。描述中的「常拿、随身携带」不要求展示手持物；这些物品由独立道具参考图在后续镜头中组合。只有明确要求人物与指定道具联合展示时才保留其握持，且各视图中道具形态一致。

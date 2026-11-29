@@ -18,6 +18,10 @@ user-invocable: false
 - 设置：`{"settings":{"episode_target_duration":90}}`。
   可配置单集目标时长、narration_voice、narration_speed 和 character_voice_binding，具体边界服从请求 schema。
 
+### 删除后重新准备与明确恢复
+
+资产表中不存在目标条目时，用户要求准备或重新生成资产，按当前源稿、人物圣经和全剧设定重新编写 description，再用 patch_project 登记。先执行 generate-assets 的生成前准备。磁盘仍有同名图片或 versions 历史只表示历史文件被保留，不表示用户要求恢复旧描述、旧图或旧设计；不能以“避免重复实体”或“补登记”为由从版本 prompt 抄回 description。仅在用户明确要求恢复历史版本时才使用相应历史设定。已有当前条目的身份复用与已有内容保护仍保留，不擅自改写其他资产。
+
 角色衍生用 `entries.{角色名}.derivatives` 登记，仅写相对本体变化的 description。
 视觉引用写 `@[角色/衍生]`，声音始终绑定本体。
 资产图、原图和媒体路径由生成或上传服务维护，不通过 upsert 伪造。

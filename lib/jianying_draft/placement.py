@@ -18,8 +18,10 @@ from typing import Protocol
 
 from lib.bgm.library import BgmSource
 from lib.edit_timeline.bgm import place_bgm
-from lib.edit_timeline.model import EditClip, EditTimelineContent, Transition
+from lib.edit_timeline.model import ClipReframe, EditClip, EditTimelineContent, Transition, source_audio_fades_us
 from lib.edit_timeline.readout import effective_source_range_us
+from lib.edit_timeline.reframe import effective_reframe
+from lib.edit_timeline.source_audio import SourceAudioWindow, source_audio_window
 from lib.jianying_draft.basis import DraftNarration, DraftUnitBasis
 
 
@@ -97,6 +99,10 @@ class PlacedClip:
     volume: float
     hold_us: int
     transition_to_next: Transition | None = None
+    source_fade_in_us: int = 0
+    source_fade_out_us: int = 0
+    source_audio: SourceAudioWindow | None = None
+    reframe: ClipReframe | None = None
 
     @property
     def source_out_us(self) -> int:
@@ -145,12 +151,30 @@ class PlacedBgmAudio:
 
 
 @dataclass(frozen=True, slots=True)
+class PlacedSourceAudio:
+    clip_id: str
+    unit_id: str
+    video_path: str
+    start_us: int
+    source_in_us: int
+    duration_us: int
+    volume: float
+    fade_in_us: int
+    fade_out_us: int
+
+    @property
+    def end_us(self) -> int:
+        return self.start_us + self.duration_us
+
+
+@dataclass(frozen=True, slots=True)
 class DraftPlacement:
     duration_us: int
     clips: tuple[PlacedClip, ...]
     narrations: tuple[PlacedNarration, ...]
     subtitles: tuple[PlacedSubtitle, ...]
     bgm: tuple[PlacedBgmAudio, ...] = ()
+    source_audio: tuple[PlacedSourceAudio, ...] = ()
 
 
 def _source_window(clip: EditClip, unit: UnitMaterial) -> tuple[int, int]:
@@ -164,15 +188,21 @@ def _clip_subtitles(clip: PlacedClip, unit: UnitMaterial, *, carries: bool) -> l
             return []
         return [PlacedSubtitle(clip.start_us + cue.start_us, cue.duration_us, cue.text) for cue in unit.subtitles]
     placed: list[PlacedSubtitle] = []
+    audio = clip.source_audio
+    source_in = audio.source_in_us if audio is not None else clip.source_in_us
+    source_out = source_in + audio.duration_us if audio is not None else clip.source_out_us
+    start_us = audio.start_us if audio is not None else clip.start_us
     for cue in unit.subtitles:
-        start = max(cue.start_us, clip.source_in_us)
-        end = min(cue.end_us, clip.source_out_us)
+        start = max(cue.start_us, source_in)
+        end = min(cue.end_us, source_out)
         if end > start:
-            placed.append(PlacedSubtitle(clip.start_us + start - clip.source_in_us, end - start, cue.text))
+            placed.append(PlacedSubtitle(start_us + start - source_in, end - start, cue.text))
     return placed
 
 
-def _within_timeline[T: (PlacedNarration, PlacedSubtitle)](items: list[T], duration_us: int) -> tuple[T, ...]:
+def _within_timeline[T: (PlacedNarration, PlacedSubtitle, PlacedSourceAudio)](
+    items: list[T], duration_us: int
+) -> tuple[T, ...]:
     """按起点排列，超出时间线末尾的部分截断，截成空的丢弃；彼此的重叠保留。"""
     kept: list[T] = []
     for item in sorted(items, key=lambda item: item.start_us):
@@ -182,7 +212,9 @@ def _within_timeline[T: (PlacedNarration, PlacedSubtitle)](items: list[T], durat
     return tuple(kept)
 
 
-def stack_tracks[T: (PlacedNarration, PlacedSubtitle)](items: Sequence[T]) -> tuple[tuple[T, ...], ...]:
+def stack_tracks[T: (PlacedNarration, PlacedSubtitle, PlacedSourceAudio)](
+    items: Sequence[T],
+) -> tuple[tuple[T, ...], ...]:
     """把可能重叠的片段分到尽量少的轨上，每条轨内不重叠：按起点依次放进第一条已空出的轨，都不空就新开一条。"""
     tracks: list[list[T]] = []
     for item in sorted(items, key=lambda item: item.start_us):
@@ -206,12 +238,40 @@ def place_timeline(
     clips: list[PlacedClip] = []
     narrations: list[PlacedNarration] = []
     subtitles: list[PlacedSubtitle] = []
+    source_audio: list[PlacedSourceAudio] = []
     cursor = 0
     for clip in content.clips:
         unit = units.get(clip.unit_id)
         if unit is None:
             continue
         source_in, source_out = _source_window(clip, unit)
+        fade_in, fade_out = source_audio_fades_us(clip, source_out - source_in)
+        audio = None
+        if clip.source_audio_lead_us or clip.source_audio_tail_us or effective_reframe(clip, unit.video_version):
+            audio = source_audio_window(
+                picture_start_us=cursor,
+                source_in_us=source_in,
+                source_duration_us=source_out - source_in,
+                media_duration_us=unit.video_duration_us,
+                lead_us=clip.source_audio_lead_us,
+                tail_us=clip.source_audio_tail_us,
+                fade_in_us=clip.source_fade_in_us,
+                fade_out_us=clip.source_fade_out_us,
+            )
+            if audio.duration_us and clip.source_volume * unit.source_gain > 0:
+                source_audio.append(
+                    PlacedSourceAudio(
+                        clip.id,
+                        clip.unit_id,
+                        unit.video_path,
+                        audio.start_us,
+                        audio.source_in_us,
+                        audio.duration_us,
+                        clip.source_volume * unit.source_gain,
+                        audio.fade_in_us,
+                        audio.fade_out_us,
+                    )
+                )
         placed = PlacedClip(
             clip_id=clip.id,
             unit_id=clip.unit_id,
@@ -220,6 +280,10 @@ def place_timeline(
             source_in_us=source_in,
             source_duration_us=source_out - source_in,
             volume=clip.source_volume * unit.source_gain,
+            reframe=effective_reframe(clip, unit.video_version),
+            source_fade_in_us=fade_in,
+            source_fade_out_us=fade_out,
+            source_audio=audio,
             hold_us=clip.hold_us,
             transition_to_next=clip.transition_to_next,
         )
@@ -235,6 +299,7 @@ def place_timeline(
         duration_us=cursor,
         clips=tuple(clips),
         narrations=_within_timeline(narrations, cursor),
+        source_audio=_within_timeline(source_audio, cursor),
         subtitles=_within_timeline(subtitles, cursor),
         bgm=tuple(
             PlacedBgmAudio(

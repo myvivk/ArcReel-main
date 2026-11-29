@@ -1,8 +1,10 @@
 ---
-status: accepted
+status: superseded
 ---
 
 # Review storyboard semantics before accepting generated prompts
+
+> Superseded by [ADR 0106](0106-generation-behavior-baseline.md). The default generation path must not restore this post-generation review gate.
 
 ## Decision
 

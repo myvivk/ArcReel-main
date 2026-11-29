@@ -146,6 +146,7 @@ from server.services.admission.video_batch_admission import generation_action_fo
 from server.services.project.episode_id_records import recorded_episode_ids_on
 from server.services.project.narration_settings import NarrationSettingsInput, new_project_narration_fields
 from server.services.project.workflow_planner import WorkflowPlanner
+from server.services.short_drama_generation import build_factory_context, episode_speech_estimate
 from server.services.tasks.video_caps import (
     capability_request_facts,
     duration_constraints_payload,
@@ -992,6 +993,7 @@ async def ingest_short_drama_artifacts_tool(
             payload.append((item.path, raw))
         return payload
 
+    diagnostics: list[str] = []
     try:
         await asyncio.to_thread(services.projects.load_project, scope.project_name)
         payload = await asyncio.to_thread(_load_payload)
@@ -1000,13 +1002,19 @@ async def ingest_short_drama_artifacts_tool(
             services.projects,
             scope.project_name,
             payload,
+            diagnostics=diagnostics,
         )
     except FileNotFoundError as exc:
         return ToolOutcome(problem=ToolProblem("project_not_found", str(exc)))
     except ShortDramaArtifactError as exc:
         return ToolOutcome(problem=ToolProblem("short_drama_import_refused", str(exc)))
     return ToolOutcome(
-        value={"imported": len(result), "artifacts": [item.as_dict(include_content=False) for item in result]}
+        value={
+            "imported": len(result),
+            "artifacts": [item.as_dict(include_content=False) for item in result],
+            "quality_warnings": diagnostics,
+            "quality_blocking": False,
+        }
     )
 
 
@@ -1103,17 +1111,30 @@ async def plan_short_drama_storyboards(
 class ShortDramaFactoryGenRequest(BaseModel):
     """短剧工厂文本生成请求：把某一类工厂工件的写作交给文本模型。
 
-    Agent 负责从 references / 模板 / 本集上下文 / 指令组装好 ``prompt``（与可选
-    ``system_prompt``），本工具经 ``TextGenerator`` 用 COMPLEX 档文本模型产出该工件
+    Agent 传目标与任务指令，服务端装配项目规则和系列上下文。当前会话的未入库规划通过
+    ``episode_plan_text`` 显式传入，本工具经 ``TextGenerator`` 用 COMPLEX 档文本模型产出该工件
     Markdown 原文并返回；不解析、不转写为 ArcReel JSON。
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    prompt: str = Field(description="组装好的写作 prompt（含 references / 模板 / 本集上下文 / 指令）")
+    prompt: str = Field(description="写作目标、用户简报和任务指令；不要在此粘贴本集规划或重复规则")
+    episode_plan_text: str | None = Field(
+        default=None,
+        description="仅正文 episode 使用：本次唯一选定的完整分集规划。传入同会话新规划时不读取磁盘旧规划；省略则沿用已入库规划",
+    )
     system_prompt: str | None = Field(default=None, description="可选的系统提示，约束文风与输出格式")
     artifact: str | None = Field(
         default=None, description="工件类型标签（如 episode_plan / episode_NN），仅用于记账与回显"
+    )
+    artifact_kind: (
+        Literal["episode", "episode_plan", "character_bible", "series_outline", "ledger", "report"] | None
+    ) = Field(default=None, description="明确的工件类型，服务端据此选择规则和上下文；省略时兼容旧 artifact 标签")
+    episode: int | None = Field(
+        default=None, ge=1, description="目标集号；正文选择唯一规划，新建规划不继承本集旧规划；读取前集连续性"
+    )
+    stage: Literal["write", "review", "revise", "compliance"] = Field(
+        default="write", description="当前阶段；服务端按阶段加载对应项目参考规则"
     )
     max_output_tokens: int | None = Field(default=None, description="可选输出上限；缺省按模型登记上限")
 
@@ -1130,6 +1151,22 @@ async def generate_short_drama_factory(
     产出工厂工件 Markdown；记账 purpose 复用 ``SCRIPT_GENERATION``。
     """
     value = request.value
+    artifact_episode = re.search(r"episode[_-](\d+)", value.artifact or "")
+    episode = value.episode or (int(artifact_episode.group(1)) if artifact_episode else None)
+    tag = (value.artifact or "").lower().replace("-", "_")
+    kind = value.artifact_kind or next(
+        (name for name in ("character_bible", "series_outline", "episode_plan", "ledger", "report") if name in tag),
+        "episode",
+    )
+    context, context_evidence = await asyncio.to_thread(
+        build_factory_context,
+        _services.projects.get_project_path(scope.project_name),
+        episode,
+        value.stage,
+        kind,
+        value.prompt,
+        episode_plan_text=value.episode_plan_text,
+    )
     try:
         generator = await TextGenerator.create(
             TextTaskType.FACTORY,
@@ -1138,7 +1175,7 @@ async def generate_short_drama_factory(
         )
         result = await generator.generate(
             TextBackendRequest(
-                prompt=value.prompt,
+                prompt=context,
                 system_prompt=value.system_prompt,
                 # 工厂工件是长文本（整集规划/正文）：一律走后端默认上限，不采用调用方给的上限，
                 # 否则一次几千字的规划会在 8000/12000 这类小上限处被截断、整篇作废。
@@ -1162,6 +1199,17 @@ async def generate_short_drama_factory(
             "provider": result.provider,
             "truncated": result.truncated,
             "artifact": value.artifact,
+            "context_evidence": context_evidence,
+            "output_revision": hashlib.sha256(result.text.encode("utf-8")).hexdigest(),
+            **(
+                {
+                    "speech_estimate": episode_speech_estimate(
+                        result.text, _services.projects.get_project_path(scope.project_name)
+                    )
+                }
+                if kind == "episode"
+                else {}
+            ),
         }
     )
 

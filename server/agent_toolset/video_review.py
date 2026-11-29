@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from lib.video_review.contact_sheet import MAX_FRAMES_PER_SHEET
 from server.agent_toolset.declaration import BLOCKED, ToolDeclaration
+from server.media_tools.timeline_seams import (
+    InspectTimelineSeamsRequest,
+    inspect_timeline_seams,
+    seam_inspection_images,
+    seam_inspection_projection,
+    seam_inspection_summary,
+)
 from server.media_tools.video_review import (
     MAX_FRAMES_PER_CALL,
     MAX_FRAMES_PER_UNIT,
@@ -53,6 +60,25 @@ INSPECT_VIDEO_UNITS = ToolDeclaration(
     images=inspect_video_units_images,
 )
 
-VIDEO_REVIEW_TOOLS = (INSPECT_VIDEO_UNITS,)
+INSPECT_TIMELINE_SEAMS = ToolDeclaration(
+    name="inspect_timeline_seams",
+    description=(
+        "自动剪辑前查看相邻片段的成对边界画面。先读取脚本和时间线，再按 next_offset 分页直到结束；"
+        "结果给出前镜末尾、后镜开头、内部切镜、精确源帧时刻、对白原文和绑定版本。图片按每接缝左后右排列。"
+        "结合叙事、反应、视线和动作选择自然切点；硬切正常，画面相似不是必要条件。"
+        "可缩小 window 细看候选切点。图片不含声音，不能声称已听辨或用静音猜测删对白。"
+        "基于结果为 auto_edit_episode 提交覆盖所有接缝的 seam_plan；保留时说明依据或素材限制。"
+        "这是出片前的剪辑输入，不是成片后评分、独立审查或返修循环。"
+    ),
+    request_model=InspectTimelineSeamsRequest,
+    migration=BLOCKED,
+    domain_key="timeline_seams",
+    handler=inspect_timeline_seams,
+    summary=seam_inspection_summary,
+    projection=seam_inspection_projection,
+    images=seam_inspection_images,
+)
+
+VIDEO_REVIEW_TOOLS = (INSPECT_VIDEO_UNITS, INSPECT_TIMELINE_SEAMS)
 
 __all__ = ["INSPECT_VIDEO_UNITS", "VIDEO_REVIEW_TOOLS"]

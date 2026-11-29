@@ -297,6 +297,21 @@ class ProjectEventService:
         finally:
             await self._unsubscribe(project_name, queue)
 
+    def publish_render_progress(self, project_name: str, task_id: str, progress: dict[str, object]) -> None:
+        """Progress does not mutate the project snapshot or trigger a filesystem scan."""
+        channel = self._channels.get(project_name)
+        if channel is not None:
+            channel.sse.broadcast(
+                (
+                    "render_progress",
+                    {
+                        "project_name": project_name,
+                        "task_id": task_id,
+                        "progress": progress,
+                    },
+                )
+            )
+
     def publish_assistant_session_resumed(self, project_name: str, session_id: str) -> None:
         """向项目订阅者广播会话回到 running；没有订阅者时丢弃。须在事件循环线程调用。"""
         channel = self._channels.get(project_name)

@@ -1,3 +1,4 @@
+import { RenderTaskProgress } from "@/components/shared/RenderTaskProgress";
 import { useId, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "cn";
@@ -43,6 +44,7 @@ export function TaskChips({ tasks }: { tasks: WorkflowTaskObservation[] }) {
                 {t(`task_status_${task.status}`, { defaultValue: t("task_status_unknown") })}
               </span>
               {row && <TaskElapsedReadout task={row} className="text-xs text-muted-foreground" />}
+              {row?.task_type === "render_final_cut" && <div className="w-full"><RenderTaskProgress task={row} compact /></div>}
             </li>
           );
         })}

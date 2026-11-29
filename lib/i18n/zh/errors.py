@@ -298,6 +298,7 @@ MESSAGES = {
     "ad_script_refused": "AI 生成脚本未能提交：{reason}",
     "short_drama_import_refused": "短剧工厂剧本导入失败：{reason}",
     "short_drama_format_invalid": "篇幅档位只能是 standard、long 或 manju",
+    "short_drama_visual_source_stale": "本集源稿已变化，当前分镜对应旧版源稿。请先按当前源稿重新机械分镜，再编写分镜提示词，之后生成参考素材；已有分镜和媒体不会自动覆盖。",
     "short_drama_factory_only": "请先通过短剧工厂生成或导入完整工件，再进行制作",
     "short_drama_source_missing": "本集没有已保存的 Markdown 源稿",
     "short_drama_source_conflict": "Markdown 源稿已被其他修改更新，请刷新后重试",

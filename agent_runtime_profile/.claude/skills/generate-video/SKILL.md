@@ -5,6 +5,8 @@ description: 为工厂机械分镜生成或重做视频，支持整集、单镜�
 
 # 生成工厂视频
 
+先读 `.claude/references/asset-state-handoff.md`，检查同一资产的展示视图与实际实体数量、固定外观与剧情状态。新任务把相关数量、状态、已给定文字写入本镜正文；评测或沿用旧内容时只报告缺口，不自动改稿、改图或确认状态。
+
 先读 `.claude/references/production-quality.md`，按其中的生成前检查、偏差返修和交付标准执行。任务成功后逐目标检查真实成片与声音，技术 completed 不作为制作验收通过；未验证项如实报告。
 
 先读 `mcp__arcreel__get_workflow_plan`。目标必须有规范工厂源稿、来源一致的机械分镜结构、

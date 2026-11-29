@@ -25,7 +25,6 @@ from lib.project.asset_types import resolve_asset_key
 from lib.project.story_plan_docs import marker_asset_names
 from lib.references.reference_catalog import build_reference_catalog, split_derivative_reference
 from lib.script.script_references import payload_reference_names
-from lib.script.short_drama_import import fragment_scene_names
 
 #: 故事规划名字按类型的分组键；与源稿标记行、登记口径同一三类。
 _STORY_PLAN_TYPES: tuple[str, ...] = ("character", "scene", "prop")
@@ -40,6 +39,44 @@ class ReferencedAsset:
     name: str
     #: 衍生所属本体的落盘真名；本体条目为 ``None``。
     owner: str | None = None
+
+
+def _episode_reference_names(
+    script: Mapping[str, Any] | None,
+    source_markdown: str | None,
+    story_plan_names: Mapping[str, Sequence[str]] | None,
+) -> list[tuple[str | None, str]]:
+    # 工厂源稿存在时不从可能已过期的视觉制作状态补入剧情资产。
+    names: list[tuple[str | None, str]] = (
+        [(None, name) for name in payload_reference_names(script)] if script is not None and not source_markdown else []
+    )
+    if source_markdown:
+        markers = marker_asset_names(source_markdown)
+        for asset_type in _STORY_PLAN_TYPES:
+            names.extend((asset_type, name) for name in markers.get(asset_type, ()))
+    if story_plan_names:
+        for asset_type in _STORY_PLAN_TYPES:
+            names.extend((asset_type, name) for name in story_plan_names.get(asset_type, ()))
+    return names
+
+
+def episode_unregistered_assets(
+    project: Mapping[str, Any],
+    script: Mapping[str, Any] | None,
+    *,
+    source_markdown: str | None = None,
+    story_plan_names: Mapping[str, Sequence[str]] | None = None,
+) -> frozenset[ReferencedAsset]:
+    """本集显式清单中尚未对应已登记资产的名称；不猜测同义名、不写入资产。"""
+    catalog = build_reference_catalog(project)
+    missing: set[ReferencedAsset] = set()
+    for asset_type, name in _episode_reference_names(script, source_markdown, story_plan_names):
+        if asset_type is None:
+            continue
+        entry = catalog.resolve(name)
+        if entry is None or entry.asset_type != asset_type:
+            missing.add(ReferencedAsset(asset_type=asset_type, name=name))
+    return frozenset(missing)
 
 
 def episode_referenced_assets(
@@ -57,22 +94,7 @@ def episode_referenced_assets(
     经 :class:`ReferenceCatalog` 决议——只算已登记的，未登记的名字不算引用。
     """
 
-    # 工厂源稿存在时不从可能已过期的视觉制作状态补入剧情资产。
-    names: list[tuple[str | None, str]] = (
-        [(None, name) for name in payload_reference_names(script)] if script is not None and not source_markdown else []
-    )
-    if source_markdown:
-        markers = marker_asset_names(source_markdown)
-        for asset_type in _STORY_PLAN_TYPES:
-            names.extend((asset_type, name) for name in markers.get(asset_type, ()))
-        # 碎片空间：已登记、在本集叙事里出现、却未用 [场景] 声明的地点（钩子 / 回忆里的旧地）。
-        # 它们同样要出资产图，否则分镜里只能靠文字硬编；口径与分镜侧的 fragment_scene_names 同源。
-        names.extend(
-            ("scene", name) for name in fragment_scene_names((project.get("scenes") or {}).keys(), source_markdown)
-        )
-    if story_plan_names:
-        for asset_type in _STORY_PLAN_TYPES:
-            names.extend((asset_type, name) for name in story_plan_names.get(asset_type, ()))
+    names = _episode_reference_names(script, source_markdown, story_plan_names)
     if not names:
         return frozenset()
     catalog = build_reference_catalog(project)
@@ -103,4 +125,4 @@ def episode_referenced_assets(
     return frozenset(referenced)
 
 
-__all__ = ["ReferencedAsset", "episode_referenced_assets"]
+__all__ = ["ReferencedAsset", "episode_referenced_assets", "episode_unregistered_assets"]

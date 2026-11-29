@@ -280,7 +280,21 @@ export function useProjectEventsSSE(projectName?: string | null): void {
         }
         // 会话恢复通知只推一次，订阅建立之前（含首次建连前的失败重试）发出的已经错过；
         // 首次快照也要核对：会话 hook 的加载读到的状态可能早于这次恢复。
+        void useTasksStore.getState().refreshTasks();
         useAssistantStore.getState().requestSessionResync(projectName);
+      },
+      onRenderProgress(payload) {
+        if (disposed || payload.project_name !== projectName) return;
+        const store = useTasksStore.getState();
+        if (!store.tasks.some((task) => task.task_id === payload.task_id)) {
+          void store.refreshTasks();
+          return;
+        }
+        store.setTasks((tasks) => tasks.map((task) => {
+          if (task.task_id !== payload.task_id || (task.status !== "running" && task.status !== "queued")) return task;
+          if (task.progress && Date.parse(task.progress.reported_at) >= Date.parse(payload.progress.reported_at)) return task;
+          return { ...task, status: "running", progress: payload.progress, updated_at: payload.progress.reported_at };
+        }));
       },
       onChanges(payload: ProjectChangeBatchPayload) {
         if (disposed) return;

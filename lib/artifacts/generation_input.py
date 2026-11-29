@@ -327,11 +327,10 @@ def storyboard_image_input(
     """按项目现状为一张分镜图备齐生成输入。
 
     装配序：商品（每件先资产图、再原图；没有资产图的商品只用原图）→ 角色、场景、道具资产图
-    （按字段序）→ 上一分镜图（序号大于 0 且不是 ``segment_break`` 时），整条按路径去重、保留
-    首次出现。
+    （按字段序）→ 项目画风锚图，整条按路径去重、保留首次出现。不附带上一分镜图或宫格末格。
 
     拒绝：引用未登记；角色、场景、道具没有资产图或资产图不可用；商品声明了资产图但不可用；
-    声明了原图但读不到；提示词待生成。略去：上一分镜图不可用。商品既没有资产图也没有原图时
+    声明了原图但读不到；提示词待生成。略去：项目画风锚图不可用。商品既没有资产图也没有原图时
     只用文字，不算缺口。
 
     条目不存在或字段结构损坏抛 ``ValueError``。
@@ -341,7 +340,7 @@ def storyboard_image_input(
     resolved = find_storyboard_item(items, id_field, resource_id)
     if resolved is None:
         raise ValueError(f"scene/segment not found: {resource_id}")
-    item, index = resolved
+    item, _index = resolved
 
     style = project.get("style", "")
     style_description = project.get("style_description", "")
@@ -361,9 +360,6 @@ def storyboard_image_input(
     for asset_type, field in (("character", char_field), ("scene", scene_field), ("prop", prop_field)):
         for name in _reference_names(item, field):
             assembly.add_sheet(catalog, asset_type, name)
-
-    if index > 0 and not item.get("segment_break"):
-        assembly.add_previous_storyboard(items[index - 1], id_field=id_field, episode=episode)
 
     # 画风锚图：压住两次生图之间的色温、质感与光线漂移；项目没设参考图就略过。
     style_image = project.get("style_image")

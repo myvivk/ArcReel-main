@@ -11,10 +11,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from difflib import SequenceMatcher
 from itertools import pairwise
+from typing import Any
 
+from lib.project.asset_types import ASSET_SPECS
 from lib.prompts.prompt_style import normalize_style_value
 from lib.prompts.prompt_templates.builtin import builtin_templates
 from lib.prompts.reference_image_numbering import (
@@ -23,6 +25,7 @@ from lib.prompts.reference_image_numbering import (
     reference_images_declaration,
     render_reference_mentions,
 )
+from lib.references.reference_catalog import build_reference_catalog
 from lib.script.grid.keyframe_parser import ShotFrame
 from lib.script.grid.keyframe_selection import selected_shot_indices
 from lib.script.grid.layout import grid_aspect_ratio_for, panel_aspect_ratio_for
@@ -158,10 +161,10 @@ def build_shot_grid_prompt(
     style_description: str = "",
     scene_opening: str = "",
     scene: str = "",
-    model_facts: str | None = None,
     reference_skill: str | None = None,
     anchor_cells: Sequence[ShotFrame] = (),
     references: Sequence[ReferenceImageSlot] = (),
+    project: Mapping[str, Any] | None = None,
 ) -> str:
     """渲染单分镜宫格的最终提示词（四段式，``storyboard/shot_grid`` 模版）。
 
@@ -172,10 +175,10 @@ def build_shot_grid_prompt(
         style / style_description: 项目画风与画风描述。
         scene_opening: 分镜提示词 scene 的导语段，作为跨格基调进「风格与锚点」。
         scene: 完整分镜提示词；提供时由生图模型直接选取关键瞬间，cells 仅用于旧调用兼容。
-        model_facts: 目标视频模型的参考图口径；提供时约束 K 帧的取景与名额。
         reference_skill: 项目内参考素材写作 skill 的出图规则；提供时优先于模板默认取景说明。
         anchor_cells: 按时间段解析出的取景锚点；提供时优先按这些瞬间取格。
         references: 实际随请求发出的参考图，其位置即「图N」编号。
+        project: 项目资产目录，按实际参考图匹配已保存的资产描述。
 
     Raises:
         ValueError: 逐格序列为空（一个镜头都解析不出来）。
@@ -195,13 +198,24 @@ def build_shot_grid_prompt(
         for frame in (resolve_grid_cells(anchor_cells, count) if anchor_cells else [])
     ]
     grid_aspect_ratio = grid_aspect_ratio_for(rows, cols, canvas_ratio)
+    catalog = build_reference_catalog(project)
+    descriptions: list[str] = []
+    for position, reference in enumerate(references, start=1):
+        if reference.logical_type not in ASSET_SPECS or reference.logical_id is None:
+            continue
+        entry = catalog.lookup(reference.logical_type, reference.logical_id)
+        if entry is None or not isinstance(entry.asset, Mapping):
+            continue
+        description = entry.asset.get("description")
+        if isinstance(description, str) and description.strip():
+            descriptions.append(f"图{position}（{entry.name}）：{description.strip()}")
     return builtin_templates.render(
         "storyboard/shot_grid",
         reference_images=reference_images_declaration(references) or None,
+        asset_descriptions="\n".join(descriptions) or None,
         rows=rows,
         cols=cols,
         cell_count=count,
-        model_facts=model_facts or None,
         reference_skill=reference_skill or None,
         anchors=anchors or None,
         grid_aspect_ratio=grid_aspect_ratio,

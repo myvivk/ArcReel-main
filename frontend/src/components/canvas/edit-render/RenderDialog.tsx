@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { cn } from "cn";
 import { Clapperboard, Download, Film, Loader2, RotateCw } from "lucide-react";
 import { API } from "@/api";
+import { RenderTaskProgress } from "@/components/shared/RenderTaskProgress";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -484,6 +485,7 @@ function ArtifactStatusRow({
 function TaskProgress({ kind, submitting, task }: { kind: RenderKind; submitting: boolean; task: TaskItem | null }) {
   const { t } = useTranslation("dashboard");
   if (!submitting && task === null) return null;
+  if (task?.task_type === "render_final_cut") return <RenderTaskProgress task={task} />;
   if (task?.status === "failed") {
     return (
       <ErrorLine

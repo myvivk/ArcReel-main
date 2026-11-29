@@ -17,7 +17,6 @@ from lib.infra.json_io import atomic_write_bytes
 from lib.infra.path_safety import PathTraversalError, safe_join
 from lib.project.project_change_hints import emit_project_change_batch
 from lib.project.project_schema import resolve_creation_mode
-from lib.short_drama_quality import check_episode, check_series, report_passed
 
 
 class ShortDramaArtifactError(ValueError):
@@ -161,8 +160,6 @@ def _validate_package(prepared: list[ShortDramaArtifact], existing: list[ShortDr
             {
                 f"episode-plan/episode_{episode:02d}.plan.md",
                 f"episodes/episode_{episode:02d}.md",
-                f"reports/episode_{episode:02d}.machine.md",
-                f"compliance/episode_{episode:02d}.compliance.md",
             }
         )
     missing = sorted(path for path in required if path not in (submitted if "/" in path else combined))
@@ -171,31 +168,6 @@ def _validate_package(prepared: list[ShortDramaArtifact], existing: list[ShortDr
     for path in required:
         if not combined[path].content.decode("utf-8").strip():
             raise ShortDramaArtifactError(f"工件内容不能为空：{path}")
-    bible = combined["character-bible.md"].content.decode("utf-8")
-    scripts = {
-        item.episode: item.content.decode("utf-8")
-        for item in combined.values()
-        if item.kind == "episode" and item.episode is not None
-    }
-    for episode in sorted(episodes):
-        issues = check_episode(
-            scripts[episode], bible=bible, previous=[text for number, text in scripts.items() if number < episode]
-        )
-        failures = [issue.render() for issue in issues if issue.level == "fail"]
-        if failures:
-            raise ShortDramaArtifactError(f"第 {episode} 集机检未过：{'；'.join(failures)}")
-        for path in (f"reports/episode_{episode:02d}.machine.md", f"compliance/episode_{episode:02d}.compliance.md"):
-            if not report_passed(submitted[path].content.decode("utf-8")):
-                raise ShortDramaArtifactError(f"报告未通过或缺少明确结论（结果: PASSED）：{path}")
-    ledger = combined["ledger.md"].content.decode("utf-8")
-    total = re.search(r"总集数\s*[:：]\s*(\d+)", ledger)
-    failures = [
-        issue.render()
-        for issue in check_series(ledger, scripts=scripts, total_episodes=int(total.group(1)) if total else 80)
-        if issue.level == "fail"
-    ]
-    if failures:
-        raise ShortDramaArtifactError(f"系列机检未过：{'；'.join(failures)}")
 
 
 def ingest_short_drama_artifacts(
@@ -204,6 +176,7 @@ def ingest_short_drama_artifacts(
     artifacts: list[tuple[str, bytes]],
     *,
     expected_revisions: dict[str, str] | None = None,
+    diagnostics: list[str] | None = None,
 ) -> list[ShortDramaArtifact]:
     if not artifacts:
         raise ShortDramaArtifactError("至少需要一个短剧工件")

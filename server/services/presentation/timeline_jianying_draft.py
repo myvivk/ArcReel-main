@@ -36,7 +36,10 @@ from lib.edit_timeline.store import EditTimelineStore
 from lib.episode.episode_ids import episode_file_label
 from lib.i18n import _ as translate_default
 from lib.infra.async_thread import run_sync_transaction
+from lib.infra.ffmpeg import ffmpeg_executable, local_file_input
+from lib.infra.media_probe import probe_media
 from lib.infra.path_safety import safe_join
+from lib.infra.subprocess_deadline import run_with_deadline
 from lib.infra.thumbnail import extract_video_frame_before
 from lib.jianying_draft.archive import (
     JianyingDraftArchiveError,
@@ -130,6 +133,47 @@ class JianyingDraftJob:
                     clip_id=clip.clip_id,
                 )
             hold_frames[clip.clip_id] = frame
+        source_audio_files: dict[str, Path] = {}
+        for audio in self.placement.source_audio:
+            video = safe_join(self.project_dir, audio.video_path, require_file=True)
+            target = workspace / f"source_{audio.clip_id}.flac"
+            media = await probe_media(video)
+            inputs = (
+                ["-ss", str(audio.source_in_us / 1_000_000), *local_file_input(video), "-map", "0:a:0"]
+                if any(stream.kind == "audio" for stream in media.streams)
+                else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+            )
+            result = await run_with_deadline(
+                [
+                    ffmpeg_executable(),
+                    "-hide_banner",
+                    "-nostdin",
+                    "-y",
+                    *inputs,
+                    "-vn",
+                    "-af",
+                    "apad=pad_dur=0.01",
+                    "-t",
+                    str(audio.duration_us / 1_000_000 + 0.001),
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "flac",
+                    str(target),
+                ],
+                deadline_seconds=max(60, audio.duration_us / 1_000_000 * 4),
+                capture_stderr=True,
+                cleanup_paths=(target,),
+            )
+            if result.returncode:
+                raise JianyingDraftError(
+                    "jianying_draft_presentation_unavailable",
+                    f"无法提取视频单元 {audio.unit_id} 的跨镜原声",
+                    unit_id=audio.unit_id,
+                )
+            source_audio_files[audio.clip_id] = target
         width, height = self.canvas
         await run_sync_transaction(
             write_jianying_draft,
@@ -138,6 +182,7 @@ class JianyingDraftJob:
             width=width,
             height=height,
             hold_frames=hold_frames,
+            source_audio_files=source_audio_files,
             with_narration_track=self.narration == WITH_NARRATION,
             output=output,
             workspace=workspace,

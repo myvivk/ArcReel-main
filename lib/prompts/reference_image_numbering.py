@@ -50,7 +50,7 @@ REFERENCE_IMAGES_CLAMPED_WARNING = "ref_too_many_images"
 #: 按资产类型的类型说明；商品条目并入保真要求。
 _TYPE_DESCRIPTIONS: dict[str, str] = {
     "product": "商品参考图，画面中的商品须与之完全一致",
-    "character": "角色参考图",
+    "character": "角色资产图；表情、姿态与动作按当前分镜呈现",
     "scene": "场景参考图",
     "prop": "道具参考图",
 }

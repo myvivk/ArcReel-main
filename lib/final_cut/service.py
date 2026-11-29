@@ -58,6 +58,7 @@ from lib.final_cut.ffmpeg_render import (
     accept_final_cut,
     render_plan_to_file,
 )
+from lib.final_cut.progress import RenderProgress, RenderProgressReporter, report_progress
 from lib.final_cut.render_plan import RenderMedia, plan_render, render_clips
 from lib.final_cut.subtitles import BurnedSubtitle
 from lib.infra.ffmpeg import FfmpegUnavailableError, ffmpeg_executable
@@ -273,30 +274,56 @@ class FinalCutService:
             )
         return inputs
 
-    async def _render_media(self, inputs: FinalCutInputs) -> dict[str, RenderMedia]:
+    async def _render_media(
+        self, inputs: FinalCutInputs, progress: RenderProgressReporter | None = None
+    ) -> dict[str, RenderMedia]:
         media: dict[str, RenderMedia] = {}
-        for item in inputs.clips:
-            video = item.video
-            if video.unit_id in media:
-                continue
-            path = video.snapshot
-            try:
-                probe = await probe_media(path, spawn=self._spawn)
-            except MediaProbeError as exc:
-                raise FinalCutError(
-                    "final_cut_render_failed", f"视频单元 {video.unit_id} 的视频无法探测：{exc}", unit_id=video.unit_id
-                ) from exc
-            stream = probe.first_stream("video")
-            if stream is None or not stream.duration_seconds:
-                raise FinalCutError(
-                    "final_cut_render_failed", f"视频单元 {video.unit_id} 的视频没有可用画面", unit_id=video.unit_id
-                )
-            media[video.unit_id] = RenderMedia(
-                path=path,
-                video_version=video.version,
-                duration_us=round(stream.duration_seconds * 1_000_000),
-                has_audio=video.provider_audio and probe.first_stream("audio") is not None,
-            )
+        videos = {item.video.unit_id: item.video for item in inputs.clips}
+        total = len(videos)
+        await report_progress(progress, RenderProgress(stage="inspect", completed=0, total=total))
+        semaphore = asyncio.Semaphore(3)
+        progress_lock = asyncio.Lock()
+
+        async def inspect(unit_id: str) -> None:
+            video = videos[unit_id]
+            async with semaphore:
+                try:
+                    probe = await probe_media(video.snapshot, spawn=self._spawn)
+                except MediaProbeError as exc:
+                    raise FinalCutError(
+                        "final_cut_render_failed",
+                        f"视频单元 {video.unit_id} 的视频无法探测：{exc}",
+                        unit_id=video.unit_id,
+                    ) from exc
+                stream = probe.first_stream("video")
+                if stream is None or not stream.duration_seconds:
+                    raise FinalCutError(
+                        "final_cut_render_failed", f"视频单元 {video.unit_id} 的视频没有可用画面", unit_id=video.unit_id
+                    )
+                async with progress_lock:
+                    media[unit_id] = RenderMedia(
+                        path=video.snapshot,
+                        video_version=video.version,
+                        duration_us=round(stream.duration_seconds * 1_000_000),
+                        has_audio=video.provider_audio and probe.first_stream("audio") is not None,
+                    )
+                    await report_progress(
+                        progress,
+                        RenderProgress(
+                            stage="inspect",
+                            completed=len(media),
+                            total=total,
+                            unit_id=unit_id,
+                        ),
+                    )
+
+        # TaskGroup settles sibling subprocess cleanup before snapshot cleanup can begin.
+        try:
+            async with asyncio.TaskGroup() as group:
+                for unit_id in videos:
+                    group.create_task(inspect(unit_id))
+        except ExceptionGroup as exc:
+            raise exc.exceptions[0] from exc
         return media
 
     async def _materials(self, project_name: str, checked: _Checked) -> UnitMaterials:
@@ -376,17 +403,29 @@ class FinalCutService:
         revision: int | None = None,
         narration: DraftNarration | None = None,
         subtitles: SubtitleMode | None = None,
+        progress: RenderProgressReporter | None = None,
+        expected_video_versions: dict[str, int] | None = None,
     ) -> FinalCutRender:
         """把剪辑时间线的指定修订（缺省为最新修订）渲染成成片并登记；省略的选项按项目补齐，同 :meth:`check`。"""
+        await report_progress(progress, RenderProgress(stage="prepare"))
         checked = await self._checked(project_name, timeline_id, revision, narration, subtitles)
         variant = checked.check.variant
         inputs = await asyncio.to_thread(self._snapshot, project_name, checked)
+        if expected_video_versions is not None:
+            if set(expected_video_versions) != {item.video.unit_id for item in inputs.clips}:
+                raise EditTimelineError("revision_conflict", "自动剪辑分析后素材集合已改变，请重新提交")
+            for item in inputs.clips:
+                if expected_video_versions.get(item.video.unit_id) != item.video.version:
+                    raise EditTimelineError(
+                        "revision_conflict", "自动剪辑分析后视频版本已改变，请重新提交", unit_id=item.video.unit_id
+                    )
         materials = await self._materials(project_name, checked) if variant.consumes_unit_materials else None
         if materials is not None:
             inputs = replace(inputs, units=materials.bases)
         basis = final_cut_basis(inputs)
         project_dir = self._project_dir(project_name)
-        media = await self._render_media(inputs)
+        media = await self._render_media(inputs, progress)
+        await report_progress(progress, RenderProgress(stage="compose"))
         plan = plan_render(render_clips([item.clip for item in inputs.clips], media), inputs.profile)
         if not plan.segments:
             raise FinalCutError("final_cut_empty", "剪辑时间线没有可渲染的剪辑片段", timeline_id=inputs.timeline_id)
@@ -415,10 +454,14 @@ class FinalCutService:
                 subtitles=burned,
                 deadlines=self._deadlines,
                 spawn=self._spawn,
+                progress=progress,
             )
 
         async def accept_step(output: Path) -> FinalCutAcceptance:
-            return await accept_final_cut(output, plan, spawn=self._spawn)
+            await report_progress(progress, RenderProgress(stage="verify"))
+            acceptance = await accept_final_cut(output, plan, spawn=self._spawn)
+            await report_progress(progress, RenderProgress(stage="publish"))
+            return acceptance
 
         rendered = await commit_rendered_artifact(
             project_dir,

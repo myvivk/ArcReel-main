@@ -48,7 +48,7 @@ from lib.project.asset_derivatives import (
     split_derivative_artifact_id,
 )
 from lib.project.asset_types import ASSET_SPECS, asset_name_comparison_key, resolve_asset_key
-from lib.project.episode_asset_references import ReferencedAsset, episode_referenced_assets
+from lib.project.episode_asset_references import ReferencedAsset, episode_referenced_assets, episode_unregistered_assets
 from lib.project.project_manager import ProjectManager, find_episode
 from lib.project.story_plan_docs import episode_plan_asset_names
 from lib.prompts.prompt_builders import build_character_derivative_prompt
@@ -246,6 +246,8 @@ class AssetSheetBatchPlan:
     generating: frozenset[str]
     preflight: GenerationBatchResult
     states: Mapping[str, GenerationTargetState] = field(default_factory=dict)
+    episode_references: frozenset[ReferencedAsset] | None = None
+    unregistered_assets: frozenset[ReferencedAsset] = frozenset()
 
     @property
     def target_ids(self) -> list[str]:
@@ -478,11 +480,14 @@ async def load_asset_sheet_batch_plan(
 ) -> tuple[dict[str, Any], AssetSheetBatchPlan]:
     """读取项目现状并规划一批；返回规划所依据的项目载荷与规划结果。"""
 
-    def _read() -> tuple[dict[str, Any], ArtifactCurrencyResolver, frozenset[ReferencedAsset] | None]:
+    def _read() -> tuple[
+        dict[str, Any], ArtifactCurrencyResolver, frozenset[ReferencedAsset] | None, frozenset[ReferencedAsset]
+    ]:
         project = projects.load_project(project_name)
         project_path = projects.get_project_path(project_name)
         resolver = active_artifact_currency_resolver(project_path, project)
         referenced = None
+        unregistered: frozenset[ReferencedAsset] = frozenset()
         if scope.episode_id is not None:
             episode = scope.episode_id
             # 抽取输入 = 本集剧本（工厂源稿）+ 故事规划，与集页资产视图、一键同一口径（方案 §2.2）。
@@ -493,15 +498,18 @@ async def load_asset_sheet_batch_plan(
                     "asset sheet batch: conflicting short drama source for project %s ep %s", project_name, episode
                 )
                 source = None
+            script = load_episode_script(projects, project_name, episode)
+            markdown = source.markdown if source is not None else None
+            plan_names = episode_plan_asset_names(project_path, episode=episode)
             referenced = episode_referenced_assets(
-                project,
-                load_episode_script(projects, project_name, episode),
-                source_markdown=source.markdown if source is not None else None,
-                story_plan_names=episode_plan_asset_names(project_path, episode=episode),
+                project, script, source_markdown=markdown, story_plan_names=plan_names
             )
-        return project, resolver, referenced
+            unregistered = episode_unregistered_assets(
+                project, script, source_markdown=markdown, story_plan_names=plan_names
+            )
+        return project, resolver, referenced, unregistered
 
-    project, resolver, referenced = await asyncio.to_thread(_read)
+    project, resolver, referenced, unregistered = await asyncio.to_thread(_read)
     draft = await asyncio.to_thread(plan_asset_sheet_batch, project, resolver, scope, referenced=referenced)
     active = await active_asset_unit_ids(
         queue,
@@ -509,7 +517,7 @@ async def load_asset_sheet_batch_plan(
         units=[draft.units[unit_id] for unit_id in draft.target_ids],
         user_id=user_id,
     )
-    return project, replace(draft, generating=active)
+    return project, replace(draft, generating=active, episode_references=referenced, unregistered_assets=unregistered)
 
 
 def asset_sheet_statuses(project: Mapping[str, Any], resolver: ArtifactCurrencyResolver | None) -> list[dict[str, Any]]:

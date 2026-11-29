@@ -107,6 +107,7 @@ def _task_to_dict(row: Task) -> dict[str, Any]:
         "payload": _json_loads(row.payload_json, {}),
         "status": row.status,
         "result": _json_loads(row.result_json, {}),
+        "progress": _json_loads(row.progress_json, None),
         "error_message": row.error_message,
         "source": row.source,
         "dependency_task_id": row.dependency_task_id,
@@ -540,6 +541,7 @@ class TaskRepository(BaseRepository):
             .where(Task.task_id == target_task_id, Task.status == "queued")
             .values(
                 status="running",
+                progress_json=None,
                 started_at=now,
                 updated_at=now,
             )
@@ -556,6 +558,15 @@ class TaskRepository(BaseRepository):
         task_data = _task_to_dict(running_task)
         await self.session.commit()
         return task_data
+
+    async def update_progress(self, task_id: str, progress: dict[str, Any]) -> None:
+        """Only running tasks accept progress; terminal state always wins."""
+        await self.session.execute(
+            update(Task)
+            .where(Task.task_id == task_id, Task.status == "running")
+            .values(progress_json=_json_dumps(progress), updated_at=utc_now())
+        )
+        await self.session.commit()
 
     async def mark_succeeded(self, task_id: str, result: dict[str, Any] | None = None) -> int:
         """SQL `WHERE status='running'` 守卫；返回受影响行数。

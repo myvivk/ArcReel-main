@@ -42,7 +42,7 @@ from lib.project.asset_types import (
     record_asset_aliases,
     resolve_asset_key,
 )
-from lib.project.story_plan_docs import collect_story_plan
+from lib.project.story_plan_docs import collect_story_plan, story_plan_sections
 from lib.references.reference_catalog import split_derivative_reference
 from lib.script.short_drama_import import parse_short_drama_episode
 from lib.script.short_drama_source import short_drama_source_relative_path
@@ -281,6 +281,13 @@ def collect_asset_context(
         "script_source": collect_script_source(project_dir, asset_type, name, episode=episode),
         "story_plan": collect_story_plan(project_dir, asset_type, name, episode=episode),
         "focus_episode": episode_key,
+        "style": project.get("style") or "",
+        "style_description": project.get("style_description") or "",
+        "project_setting": [
+            f"【{path.relative_to(project_dir).as_posix()}】\n{body}"
+            for kind in ("character_bible", "series_outline")
+            for path, body in story_plan_sections(project_dir, kind)
+        ],
     }
 
 
@@ -300,7 +307,7 @@ def build_ai_fill_prompt(asset_type: str, name: str, context: Mapping[str, Any])
     existing_parts: list[str] = []
     if existing.get("description"):
         existing_parts.append(
-            f"- description（已有，仅在本次资产准备优化授权范围内改进，不得丢失原事实）：{existing['description']}"
+            f"- description（历史输入；不自动视为已确认事实，仅在明确授权范围内修改）：{existing['description']}"
         )
     if asset_type == "character" and existing.get("voice_style"):
         existing_parts.append(f"- voice_style（已有，勿改）：{existing['voice_style']}")
@@ -361,6 +368,23 @@ def build_ai_fill_prompt(asset_type: str, name: str, context: Mapping[str, Any])
         f"项目标题：{context.get('title') or '（未知）'}｜项目前提：{context.get('premise') or '（未知）'}\n\n"
     )
     priority = "剧本（工厂源稿）> 故事规划 > 题材补全。"
+    project_setting = "\n\n".join(str(item) for item in (context.get("project_setting") or []))
+    setting_block = (
+        "【全剧时代与美术依据｜生成前共同上下文】\n"
+        f"项目画风：{context.get('style') or '（未指定）'}\n"
+        f"风格说明：{context.get('style_description') or '（未指定）'}\n"
+        f"{project_setting or '（未提供人物圣经或全剧大纲）'}\n"
+        "这些工件用于理解同一世界的年代、职业环境与人物外观，不扩大本集资产清单。"
+        "先依据明确设定理解共同年代，再写当前资产；摄影媒介或真人画风不等于故事年代。"
+        "同一年代可以有传统工装与现代服饰，保留有据的职业差异；"
+        "不得仅凭重生、世家、小姐、账房、织坊等称谓补出古装、束发或长衫，"
+        "也不得仅凭一件旧物将其他角色改成同一历史年代。"
+        "逐项保留来源或用户明确选定的发型、服装版型、主色、层次及鞋履，不以更美观为由替换。"
+        "仅见于历史描述的补充不自动视为原文或已确认设定；与本次问题相关的无依据造型应指出缺口，"
+        "不能仅因旧描述曾写入就再次传播，也不能在无授权时改写已有字段。"
+        "工件没有明确年代或存在时代冲突时保留明确事实，指出缺口，"
+        "不擅自选朝代、不将不同来源各自扩写成互斥年代。\n\n"
+    )
 
     return (
         "你是短视频创作平台的资产描述补全与优化助手。下面给出一个项目资产的信息与剧本上下文，"
@@ -368,6 +392,7 @@ def build_ai_fill_prompt(asset_type: str, name: str, context: Mapping[str, Any])
         f"资产类型：{type_label}\n资产名：{name}\n"
         f"项目标题：{context.get('title') or '（未知）'}\n"
         f"项目前提：{context.get('premise') or '（未知）'}\n\n"
+        f"{setting_block}"
         f"{evidence}"
         f"已有字段（description 可在本次资产准备授权范围内优化；其他已有字段保留，不要重复）：\n{existing_block}\n\n"
         f"优先级：{priority}请补全或优化 description；其他字段只补空白字段，不覆盖已有内容：\n"

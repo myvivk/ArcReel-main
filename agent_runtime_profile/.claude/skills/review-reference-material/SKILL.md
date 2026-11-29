@@ -5,6 +5,8 @@ description: 评测参考素材（K 帧/宫格）的图片连续性，逐维检�
 
 # 评测参考素材
 
+先读 `.claude/references/asset-state-handoff.md`，检查同一资产的展示视图与实际实体数量、固定外观与剧情状态。新任务把相关数量、状态、已给定文字写入本镜正文；评测或沿用旧内容时只报告缺口，不自动改稿、改图或确认状态。
+
 先读 `.claude/references/production-quality.md`。先对照源设定检查时代、年龄、服装版型、鞋履和动作因果，再检查与资产的一致性；错误造型即使跨格一致也应返修。确认绑定和技术评分不能替代语义检查。
 
 先调用 `mcp__arcreel__inspect_reference_materials`，再对照附图逐项判断；确定性评测只作证据，

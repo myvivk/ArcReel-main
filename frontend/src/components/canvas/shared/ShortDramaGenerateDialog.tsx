@@ -95,7 +95,7 @@ export function buildOriginalShortDramaPrompt(b: OriginalScriptBrief): string {
     lines.push(
       "【续写任务】",
       `- 本次目标集：${rangeLabel}`,
-      "- 先读取人物圣经、全剧大纲、连续性台账、分集规划及此前集正文；冲突以已交付系列工件与台账为准。",
+      "- 系列资料由生成工具自动装配；不要重复读取全部历史或应用源码。同会话新生成未入库的工件传入后续任务。",
       "- 不要根据空简报改题材或档位；系列级工件仅在缺失时补齐，台账有变化必须提交新版。",
     );
   } else {
@@ -127,9 +127,9 @@ export function buildOriginalShortDramaPrompt(b: OriginalScriptBrief): string {
   lines.push(
     "",
     "【工厂链路要求（必须遵守，不得阉割）】",
-    "1. 先读取工厂 references / templates / examples 和 source/short_drama/ 已有的人物圣经、全剧大纲、台账、分集规划及此前集正文，续写沿用已有设定。所有工厂正文（人物圣经 / 全剧大纲 / 连续性台账 / 分集规划 / 集正文 / 机检报告 / 合规报告）一律由文本模型产出：按工件类型组装 prompt，调用 generate_short_drama_factory 生成 Markdown 原文；Agent 本人不写正文、不转写为 ArcReel JSON。",
-    "2. 每集必须走完整质量闭环：初稿 → AI 医生精修（dialogue-doctor-anti-ai）→ 规则机检（validate_episode.py，长档 / 漫剧按对应档位）→ 失败项回喂文本模型返修 → 更新 ledger.md → 阶段性 validate_series.py → 合规检查（screenplay-compliance-rules.md，红线问题返修）。机检 / 合规通过的报告随工件保存，不得裸交失败件。",
-    "3. 每个单元或批次通过后立即用唯一交稿入口 ingest_short_drama_artifacts 把七类 Markdown 工件原样写入 source/short_drama/，不得等全剧写完：系列级工件（character-bible.md / series-outline.md / ledger.md）随首批提交并可跨批复用，台账有变化必须提交新版；每集必须同批包含分集规划、集正文、机检报告与合规报告。报告基于真实检查结果生成，以“结果: PASSED / FAILED”明确结论。先把各工件最终原文用 Write 按相同相对路径暂存到 drafts/short_drama/，交稿工具每项只传相对路径、由服务端读取暂存字节，不要手抄 Base64；不改写内容、不抽取到 story_plan、不登记资产、不调用 generate_episode_script。",
+    "1. 读取 short-drama-factory 技能一次，按目标 episode、artifact_kind、stage=write 与简短任务调用 generate_short_drama_factory。规则、模板与系列资料由服务端自动装配，不逐份读取 references/templates/examples、全部历史或 server/lib 工具源码。仅按回执补读明确缺失的必需项目资料；已有会话原文直接复用。",
+    "2. 机检规格、合规与连续性规则在生成前提供给文本模型，写作时直接落实。正文返回后直接保存，不运行单集或系列机检、不另调合规审核、不自动精修、返修或重新生成，不等待质量确认。用户明确要求审查或修改时才执行。",
+    "3. 每个单元或批次生成完成后立即用唯一交稿入口 ingest_short_drama_artifacts 把Markdown 工件原样写入 source/short_drama/，不得等全剧写完：系列级工件（character-bible.md / series-outline.md / ledger.md）随首批提交并可跨批复用，台账有变化必须提交新版；每集必须同批包含分集规划与集正文；机检和合规报告可选，不为报告增加检查调用，不伪报未执行的检查。先把各工件最终原文用 Write 按相同相对路径暂存到 drafts/short_drama/，交稿工具每项只传相对路径、由服务端读取暂存字节，不要手抄 Base64；不改写内容、不抽取到 story_plan、不登记资产、不调用 generate_episode_script。",
     "4. 禁止把 import_short_drama_script / import_short_drama_series（旧导入会把工厂 Markdown 重写为原生剧本 JSON）或 generate_episode_script（旧视觉提示词生成）作为交付手段；视觉层留待后续独立制作步骤处理。",
     `5. 目标集 ${rangeLabel} 已由前端建好；工件路径用零填充集号（如 episodes/episode_${String(episodes[0]).padStart(2, "0")}.md）。`,
   );

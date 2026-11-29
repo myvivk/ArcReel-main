@@ -38,6 +38,7 @@ from pyJianYingDraft import (
     trange,
 )
 
+from lib.edit_timeline.reframe import picture_parts
 from lib.edit_timeline.transitions import transition_preset
 from lib.infra.path_safety import PathTraversalError, safe_join
 from lib.jianying_draft.placement import DraftPlacement, PlacedClip, stack_tracks
@@ -55,6 +56,7 @@ INDEX_FORMAT = 1
 SUBTITLE_TRACK = "字幕"
 NARRATION_TRACK = "旁白"
 BGM_TRACK = "BGM"
+SOURCE_AUDIO_TRACK = "原声"
 SUBTITLE_FONT = FontType.SourceHanSansCN_Bold
 EXTRA_SUBTITLE_TRACK_RAISE = 0.2
 """每多一条字幕轨，整轨字幕比上一条再上移的距离，以剪映纵向位置计（半个画布高为 1）。"""
@@ -169,6 +171,7 @@ def write_jianying_draft(
     width: int,
     height: int,
     hold_frames: Mapping[str, Path],
+    source_audio_files: Mapping[str, Path] | None = None,
     with_narration_track: bool,
     output: Path,
     workspace: Path,
@@ -187,8 +190,10 @@ def write_jianying_draft(
     script = draft.DraftFolder(str(root / "drafts")).create_draft(DRAFT_DIR, width=width, height=height)
     subtitle_tracks = stack_tracks(placement.subtitles) or ((),)
     narration_tracks = (stack_tracks(placement.narrations) or ((),)) if with_narration_track else ()
+    source_tracks = stack_tracks(placement.source_audio)
     tracks = [
         TrackSpec(TrackType.video),
+        *(TrackSpec(TrackType.audio, _track_name(SOURCE_AUDIO_TRACK, index)) for index in range(len(source_tracks))),
         *(TrackSpec(TrackType.text, _track_name(SUBTITLE_TRACK, index)) for index in range(len(subtitle_tracks))),
         *(TrackSpec(TrackType.audio, _track_name(NARRATION_TRACK, index)) for index in range(len(narration_tracks))),
         *((TrackSpec(TrackType.audio, BGM_TRACK),) if placement.bgm else ()),
@@ -198,14 +203,28 @@ def write_jianying_draft(
     for clip in placement.clips:
         segments: list[VideoSegment] = []
         if clip.source_duration_us > 0:
-            segments.append(
-                VideoSegment(
-                    VideoMaterial(staging.project_file(clip.video_path)),
-                    trange(clip.start_us, clip.source_duration_us),
-                    source_timerange=trange(clip.source_in_us, clip.source_duration_us),
-                    volume=clip.volume,
+            material = VideoMaterial(staging.project_file(clip.video_path))
+            for part in picture_parts(clip.source_in_us, clip.source_duration_us, clip.reframe):
+                position = None
+                if part.reframe is not None:
+                    r = part.reframe
+                    position = ClipSettings(
+                        scale_x=r.zoom,
+                        scale_y=r.zoom,
+                        transform_x=(r.zoom - 1) * (1 - 2 * r.x),
+                        transform_y=(r.zoom - 1) * (2 * r.y - 1),
+                    )
+                segments.append(
+                    VideoSegment(
+                        material,
+                        trange(clip.start_us + part.source_in_us - clip.source_in_us, part.duration_us),
+                        source_timerange=trange(part.source_in_us, part.duration_us),
+                        clip_settings=position,
+                        volume=0 if clip.source_audio is not None else clip.volume,
+                    )
                 )
-            )
+        if segments and clip.source_audio is None and (clip.source_fade_in_us or clip.source_fade_out_us):
+            segments[0].add_fade(clip.source_fade_in_us, clip.source_fade_out_us)
         if clip.hold_us > 0:
             still = staging.bundled_file(hold_frames[clip.clip_id], f"hold_{clip.clip_id}.png")
             segments.append(
@@ -213,11 +232,42 @@ def write_jianying_draft(
                     VideoMaterial(still),
                     trange(clip.hold_start_us, clip.hold_us),
                     source_timerange=trange(0, clip.hold_us),
+                    clip_settings=(
+                        ClipSettings(
+                            scale_x=clip.reframe.zoom,
+                            scale_y=clip.reframe.zoom,
+                            transform_x=(clip.reframe.zoom - 1) * (1 - 2 * clip.reframe.x),
+                            transform_y=(clip.reframe.zoom - 1) * (2 * clip.reframe.y - 1),
+                        )
+                        if clip.reframe is not None and clip.reframe.in_us < clip.source_out_us <= clip.reframe.out_us
+                        else None
+                    ),
                 )
             )
         _attach_transition(segments, clip)
         for segment in segments:
             script.add_segment(segment)
+
+    for index, track in enumerate(source_tracks):
+        for audio in track:
+            file = (source_audio_files or {}).get(audio.clip_id)
+            if file is None:
+                raise JianyingDraftArchiveError(f"原声素材未提取：{audio.clip_id}")
+            path = staging.bundled_file(file, f"source_{audio.clip_id}.flac")
+            segment = AudioSegment(
+                AudioMaterial(path),
+                trange(audio.start_us, audio.duration_us),
+                source_timerange=trange(0, audio.duration_us),
+                volume=audio.volume,
+            )
+            if audio.fade_in_us or audio.fade_out_us:
+                fade_in, fade_out = audio.fade_in_us, audio.fade_out_us
+                fade_total = fade_in + fade_out
+                if fade_total > audio.duration_us:
+                    fade_in = audio.duration_us * fade_in // fade_total
+                    fade_out = audio.duration_us - fade_in
+                segment.add_fade(fade_in, fade_out)
+            script.add_segment(segment, _track_name(SOURCE_AUDIO_TRACK, index))
 
     for index, track in enumerate(narration_tracks):
         for narration in track:

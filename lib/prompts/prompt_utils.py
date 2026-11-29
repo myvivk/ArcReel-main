@@ -1691,6 +1691,11 @@ def _reference_only_slot_declaration(
         parts.append(f"The reference images are {key_range} in their supplied order.")
     else:
         parts.append("The supplied images are reference images in supplied order.")
+    if key_range and asset_count:
+        parts.append(
+            "If asset reference images conflict with this shot's keyframes, prioritize the keyframes; "
+            "use asset reference images only for details not established by the keyframes."
+        )
     if slots.continues_previous:
         if key_range:
             parts.append(

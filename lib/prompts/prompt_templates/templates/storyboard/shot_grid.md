@@ -10,6 +10,7 @@ invoked_by:
 applies_to: {}
 slots:
   reference_images: 参考图类型声明，按随请求发出的参考图序位编号为「图N」；无参考图为空
+  asset_descriptions: 按实际参考图图号对应的资产登记描述；缺少描述时省略
   rows: 宫格行数
   cols: 宫格列数
   cell_count: 画格总数
@@ -17,7 +18,6 @@ slots:
   panel_aspect_ratio: 单个画格的比例，由整图比例与行列数算出
   scene_opening: 分镜提示词 scene 的导语段，跨镜头的环境 / 光线 / 氛围基线；无导语为空
   scene: 完整分镜提示词；提供时优先据此直接提取关键瞬间
-  model_facts: 目标视频模型的参考图口径（K 帧是否为首尾帧、资产图与 K 帧共享的名额）；未配置模型为空
   reference_skill: 项目内参考素材写作 skill 的出图规则；提供时优先于模板默认取景说明
   anchors: 按时间段解析出的取景锚点（number、shot_size、text）；没有时间段为空
   cells: 逐格内容（number、shot_size、text）
@@ -27,6 +27,12 @@ protected: false
 ---
 {% if reference_images %}
 Reference_Images: {{ reference_images }}
+
+{% endif %}
+{% if asset_descriptions %}
+【参考图对应资产描述】
+以下描述补充对应图片的身份与固定外观；外观描述与图片冲突时以对应图片为准。动作、表情、持物、数量及临时状态按本格分镜正文，不因资产描述中的常见动作或持物另加物件、换手或改变站位。
+{{ asset_descriptions }}
 
 {% endif %}
 你是一位专业的分镜画师。请把下面这一个分镜的关键瞬间画成一张宫格图：每一格是一个关键瞬间，不是一条镜头。
@@ -54,10 +60,6 @@ Reference_Images: {{ reference_images }}
 {% if scene_opening %}- 画面基调：{{ scene_opening }}
 {% endif %}
 {% endif %}
-{% if model_facts %}
-【目标视频模型】
-{{ model_facts }}
-{% endif %}
 {% if scene %}
 【分镜提示词】
 {{ scene }}
@@ -80,6 +82,12 @@ Reference_Images: {{ reference_images }}
 【各格内容】
 {{ partial("storyboard/shot_grid/lists/cells") }}
 {% endif %}
+
+【资产数量与剧情状态】
+- 参考图中的同一物件多视图、封面与内页或开合态是外观展示，不等于剧情中有多个实体；按分镜正文规定的实际数量画，不复制额外物件
+- 固定外观参考资产图，本格的页面、字迹、读数、开合与握持状态以分镜正文对应时刻为准；空白基础图不要求所有剧情画面保持空白
+- 同一物件跨格保持结构、栏目位置与已有内容，不让后出现的文字提前存在或让已写内容无故消失；正文未提供的文字、结构和剧情结果不自行补编
+- 只画正文明确的取舍，不将冲突的参考设计各复制成一件，也不在单格叠加前后状态
 
 {{ partial("shared/media_style") }}
 

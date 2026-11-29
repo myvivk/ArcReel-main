@@ -18,7 +18,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from lib.edit_timeline.reframe import crop_geometry
+from lib.edit_timeline.source_audio import source_audio_window
 from lib.final_cut.errors import FinalCutError
+from lib.final_cut.progress import RenderProgress, RenderProgressReporter, RenderStage, report_progress
 from lib.final_cut.render_plan import PlannedClip, RenderPlan, RenderSegment
 from lib.final_cut.subtitles import BurnedSubtitle, ass_document
 from lib.infra.ffmpeg import local_file_input
@@ -95,7 +98,25 @@ def _clip_chain(index: int, planned: PlannedClip, plan: RenderPlan) -> str:
     if planned.fade_out is not None:
         start = planned.stream_frames - planned.fade_out.frames
         filters.append(f"fade=t=out:s={start}:n={planned.fade_out.frames}:c={planned.fade_out.color}")
-    return f"[{index}:v:0]{','.join(filters)}[v{index}]"
+    label = f"[v{index}]"
+    reframe = planned.clip.reframe
+    chain = f"[{index}:v:0]{','.join(filters)}"
+    if reframe is None:
+        return chain + label
+    width_crop, height_crop, x, y = crop_geometry(reframe, width, height)
+    start = max(0, profile.frame_at(reframe.in_us - planned.clip.source_in_us) + planned.lead.frames)
+    if reframe.in_us <= planned.clip.source_in_us and not planned.lead.source_frames:
+        start = 0
+    stop = profile.frame_at(reframe.out_us - planned.clip.source_in_us) + planned.lead.frames
+    if reframe.out_us >= planned.clip.source_out_us:
+        stop += planned.hold_frames
+        if not planned.trail.source_frames:
+            stop += planned.trail.freeze_frames
+    return (
+        f"{chain},setpts=PTS-STARTPTS,split=2[plain{index}][crop{index}];"
+        f"[crop{index}]crop={width_crop}:{height_crop}:{x}:{y},scale={width}:{height},setsar=1[detail{index}];"
+        f"[plain{index}][detail{index}]overlay=shortest=1:enable='gte(n,{start})*lt(n,{stop})'{label}"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,12 +246,43 @@ def audio_mix_args(
     labels = ["[base]"]
     for planned in (item for item in plan.clips if _audible(item)):
         index = len(labels)
-        inputs += ["-ss", _seconds(planned.clip.source_in_us), *local_file_input(planned.clip.video_path)]
+        source_in_us = planned.clip.source_in_us
+        start_samples = _samples(planned.start_frame, fps)
+        source_samples = _samples(planned.source_frames, fps)
+        fade_in = planned.clip.source_fade_in_us * AUDIO_SAMPLE_RATE // 1_000_000
+        fade_out = planned.clip.source_fade_out_us * AUDIO_SAMPLE_RATE // 1_000_000
+        if planned.clip.source_audio_lead_us or planned.clip.source_audio_tail_us:
+            window = source_audio_window(
+                picture_start_us=planned.start_frame * 1_000_000 // fps,
+                source_in_us=planned.clip.source_in_us,
+                source_duration_us=planned.source_frames * 1_000_000 // fps,
+                media_duration_us=planned.clip.media_duration_us,
+                lead_us=planned.clip.source_audio_lead_us,
+                tail_us=planned.clip.source_audio_tail_us,
+                fade_in_us=planned.clip.source_fade_in_us,
+                fade_out_us=planned.clip.source_fade_out_us,
+            )
+            source_in_us = window.source_in_us
+            start_samples = window.start_us * AUDIO_SAMPLE_RATE // 1_000_000
+            source_samples = window.duration_us * AUDIO_SAMPLE_RATE // 1_000_000
+            fade_in = window.fade_in_us * AUDIO_SAMPLE_RATE // 1_000_000
+            fade_out = window.fade_out_us * AUDIO_SAMPLE_RATE // 1_000_000
+        inputs += ["-ss", _seconds(source_in_us), *local_file_input(planned.clip.video_path)]
+        source_samples = min(source_samples, max(0, total_samples - start_samples))
+        total_fade = fade_in + fade_out
+        if total_fade > source_samples:
+            fade_in = source_samples * fade_in // total_fade
+            fade_out = source_samples - fade_in
+        fades = ""
+        if fade_in:
+            fades += f"afade=t=in:ss=0:ns={fade_in},"
+        if fade_out:
+            fades += f"afade=t=out:ss={source_samples - fade_out}:ns={fade_out},"
         chains.append(
             f"[{index}:a:0]aresample={AUDIO_SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"atrim=end_sample={_samples(planned.source_frames, fps)},asetpts=PTS-STARTPTS,"
-            f"volume={planned.clip.source_volume:.4f},"
-            f"adelay=delays={_samples(planned.start_frame, fps)}S:all=1[a{index}]"
+            f"atrim=end_sample={source_samples},asetpts=PTS-STARTPTS,"
+            f"volume={planned.clip.source_volume:.4f},{fades}"
+            f"adelay=delays={start_samples}S:all=1[a{index}]"
         )
         labels.append(f"[a{index}]")
     for narration in narrations:
@@ -300,14 +352,46 @@ def mux_args(ffmpeg: str, concat_list: Path, audio: Path, output: Path) -> list[
 
 
 async def _run(
-    args: list[str], *, deadline: float, grace: float, spawn: Spawner | None, output: Path, cwd: Path | None = None
+    args: list[str],
+    *,
+    deadline: float,
+    grace: float,
+    spawn: Spawner | None,
+    output: Path,
+    cwd: Path | None = None,
+    progress: RenderProgressReporter | None = None,
+    stage: RenderStage = "video",
+    duration: float = 0,
+    segment: int | None = None,
+    segments: int | None = None,
 ) -> None:
+    async def read_progress(line: bytes) -> None:
+        key, _, value = line.decode("utf-8", errors="replace").strip().partition("=")
+        if key == "out_time_us":
+            try:
+                seconds = min(duration, max(0.0, int(value) / 1_000_000))
+            except ValueError:
+                return
+            await report_progress(
+                progress,
+                RenderProgress(
+                    stage=stage,
+                    segment=segment,
+                    segments=segments,
+                    processed_seconds=seconds,
+                    duration_seconds=duration,
+                ),
+            )
+
+    if progress is not None:
+        args = [*args[:1], "-progress", "pipe:1", "-stats_period", "1", *args[1:]]
     try:
         result = await run_with_deadline(
             args,
             deadline_seconds=deadline,
             grace=grace,
             capture_stderr=True,
+            on_stdout_line=read_progress if progress is not None else None,
             cleanup_paths=(output,),
             spawn=spawn,
             cwd=cwd,
@@ -334,6 +418,7 @@ async def render_plan_to_file(
     subtitles: Sequence[BurnedSubtitle] | None = None,
     deadlines: RenderDeadlines = DEFAULT_RENDER_DEADLINES,
     spawn: Spawner | None = None,
+    progress: RenderProgressReporter | None = None,
 ) -> None:
     """执行渲染规划：逐段渲染画面、整集混音，再拼接封装到 ``output``；中间文件只写在 ``workspace``。
 
@@ -346,6 +431,12 @@ async def render_plan_to_file(
     segment_files: list[Path] = []
     for index, segment in enumerate(plan.segments):
         segment_file = workspace / f"segment_{index:04d}.mp4"
+        await report_progress(
+            progress,
+            RenderProgress(
+                stage="video", segment=index + 1, segments=len(plan.segments), completed=index, total=len(plan.segments)
+            ),
+        )
         await _run(
             segment_args(ffmpeg, segment, plan, segment_file, burn_subtitles=burn),
             deadline=deadlines.for_seconds(segment.frames / fps),
@@ -353,8 +444,14 @@ async def render_plan_to_file(
             spawn=spawn,
             output=segment_file,
             cwd=workspace if burn else None,
+            progress=progress,
+            stage="video",
+            duration=segment.frames / fps,
+            segment=index + 1,
+            segments=len(plan.segments),
         )
         segment_files.append(segment_file)
+    await report_progress(progress, RenderProgress(stage="audio"))
     audio_file = workspace / "audio.m4a"
     await _run(
         audio_mix_args(ffmpeg, plan, audio_file, narrations=narrations, bgm=bgm),
@@ -362,17 +459,24 @@ async def render_plan_to_file(
         grace=deadlines.grace,
         spawn=spawn,
         output=audio_file,
+        progress=progress,
+        stage="audio",
+        duration=plan.duration_seconds,
     )
     concat_list = workspace / "segments.txt"
     await asyncio.to_thread(
         concat_list.write_text, "".join(f"file '{path.name}'\n" for path in segment_files), encoding="utf-8"
     )
+    await report_progress(progress, RenderProgress(stage="mux"))
     await _run(
         mux_args(ffmpeg, concat_list, audio_file, output),
         deadline=deadlines.for_seconds(plan.duration_seconds / 10),
         grace=deadlines.grace,
         spawn=spawn,
         output=output,
+        progress=progress,
+        stage="mux",
+        duration=plan.duration_seconds,
     )
 
 

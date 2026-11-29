@@ -26,6 +26,10 @@ class AgentSkillFile:
 
 #: 允许在项目设置里编辑的参考素材 skill。id 同时是 API 路径参数。
 AGENT_SKILL_FILES: dict[str, AgentSkillFile] = {
+    "short-drama-factory": AgentSkillFile(
+        "short-drama-factory",
+        ".claude/skills/short-drama-factory/SKILL.md",
+    ),
     "generate-storyboard": AgentSkillFile(
         "generate-storyboard",
         ".claude/skills/generate-storyboard/SKILL.md",

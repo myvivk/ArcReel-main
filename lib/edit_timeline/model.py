@@ -10,7 +10,7 @@ import re
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
 
 EDIT_TIMELINE_DOCUMENT_SCHEMA = 1
 
@@ -108,6 +108,23 @@ class ClipTrim(_Frozen):
         return self
 
 
+class ClipReframe(_Frozen):
+    """A fixed crop during a source-video interval; no timing or audio changes."""
+
+    in_us: Microseconds
+    out_us: Microseconds
+    basis_version: int = Field(ge=1, strict=True)
+    zoom: FiniteFloat = Field(ge=1, le=2)
+    x: FiniteFloat = Field(ge=0, le=1)
+    y: FiniteFloat = Field(ge=0, le=1)
+
+    @model_validator(mode="after")
+    def _increasing(self) -> ClipReframe:
+        if self.out_us <= self.in_us:
+            raise ValueError("out_us must exceed in_us")
+        return self
+
+
 class EditClip(_Frozen):
     """主轨上的一格：引用视频单元，画面一律取该单元的 current 视频版本。
 
@@ -117,11 +134,26 @@ class EditClip(_Frozen):
     id: str = Field(pattern=CLIP_ID_PATTERN)
     unit_id: str = Field(min_length=1)
     trim: ClipTrim | None = None
+    reframe: ClipReframe | None = None
     source_volume: Volume
+    source_fade_in_us: Microseconds = 0
+    source_fade_out_us: Microseconds = 0
+    source_audio_lead_us: Microseconds = 0
+    source_audio_tail_us: Microseconds = 0
     hold_us: Microseconds = 0
     carries_narration: bool = False
     reason: str | None = None
     transition_to_next: Transition | None = None
+
+
+def source_audio_fades_us(clip: EditClip, duration_us: int) -> tuple[int, int]:
+    """Scale overlapping source fades proportionally to the audible source duration."""
+    fade_in, fade_out = clip.source_fade_in_us, clip.source_fade_out_us
+    total = fade_in + fade_out
+    if total > duration_us and total > 0:
+        fade_in = duration_us * fade_in // total
+        fade_out = duration_us - fade_in
+    return fade_in, fade_out
 
 
 class BgmClip(_Frozen):

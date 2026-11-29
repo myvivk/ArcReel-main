@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from lib.infra.api_errors import ConflictError, NotFoundError, UnprocessableError
 from lib.project.project_manager import get_project_manager
 from lib.script.short_drama_import import assets_missing_description
+from lib.script.short_drama_readiness import review_short_drama_readiness
 from lib.script.short_drama_source import load_short_drama_source, short_drama_source_relative_path
 from lib.short_drama_ingest import load_short_drama_artifacts
 from server.auth import CurrentUser
@@ -95,7 +96,12 @@ async def get_source(project_name: str, episode: Annotated[int, PathParam(ge=1)]
             "assets_missing_description": [],
         }
     missing = await asyncio.to_thread(assets_missing_description, project, source.markdown)
-    return {**asdict(source), "exists": True, "assets_missing_description": missing}
+    return {
+        **asdict(source),
+        "exists": True,
+        "assets_missing_description": missing,
+        "readiness": review_short_drama_readiness(source.markdown),
+    }
 
 
 @router.post("/projects/{project_name}/episodes/{episode}/short-drama-source/reimport")

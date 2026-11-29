@@ -26,6 +26,12 @@ class SubprocessDeadlineExceeded(TimeoutError):
 
 class _Process(Protocol):
     @property
+    def stdout(self) -> asyncio.StreamReader | None: ...
+
+    @property
+    def stderr(self) -> asyncio.StreamReader | None: ...
+
+    @property
     def returncode(self) -> int | None: ...
 
     def terminate(self) -> None: ...
@@ -97,6 +103,7 @@ async def run_with_deadline(
     grace: float = DEFAULT_TERMINATE_GRACE_SECONDS,
     capture_stdout: bool = False,
     capture_stderr: bool = False,
+    on_stdout_line: Callable[[bytes], Awaitable[None]] | None = None,
     cleanup_paths: Iterable[Path] = (),
     spawn: Spawner | None = None,
     cwd: Path | None = None,
@@ -113,12 +120,38 @@ async def run_with_deadline(
     proc = await (spawn or asyncio.create_subprocess_exec)(
         *args,
         stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE if capture_stdout else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE if capture_stdout or on_stdout_line else asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE if capture_stderr else asyncio.subprocess.DEVNULL,
         cwd=cwd,
     )
     try:
-        if capture_stdout or capture_stderr:
+        if on_stdout_line is not None:
+
+            async def consume_stdout() -> bytes:
+                chunks: list[bytes] = []
+                assert proc.stdout is not None
+                async for line in proc.stdout:
+                    await on_stdout_line(line)
+                    if capture_stdout:
+                        chunks.append(line)
+                return b"".join(chunks)
+
+            async def consume_stderr() -> bytes:
+                tail = b""
+                if proc.stderr is not None:
+                    while chunk := await proc.stderr.read(8192):
+                        tail = (tail + chunk)[-65536:]
+                return tail
+
+            async def stream_output() -> tuple[bytes, bytes]:
+                async with asyncio.TaskGroup() as group:
+                    out_task = group.create_task(consume_stdout())
+                    err_task = group.create_task(consume_stderr())
+                    group.create_task(proc.wait())
+                return out_task.result(), err_task.result()
+
+            stdout, stderr = await asyncio.wait_for(stream_output(), timeout=deadline_seconds)
+        elif capture_stdout or capture_stderr:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=deadline_seconds)
         else:
             await asyncio.wait_for(proc.wait(), timeout=deadline_seconds)
@@ -127,6 +160,10 @@ async def run_with_deadline(
         await _reap_to_completion(proc, grace, cleanup)
         raise SubprocessDeadlineExceeded(f"{args[0]} 未在 {deadline_seconds}s 内退出") from None
     except asyncio.CancelledError:
+        await _reap_to_completion(proc, grace, cleanup)
+        raise
+
+    except BaseException:
         await _reap_to_completion(proc, grace, cleanup)
         raise
 

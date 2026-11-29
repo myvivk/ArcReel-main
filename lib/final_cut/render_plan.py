@@ -18,8 +18,9 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
-from lib.edit_timeline.model import MICROSECONDS_PER_SECOND, EditClip, Transition
+from lib.edit_timeline.model import MICROSECONDS_PER_SECOND, ClipReframe, EditClip, Transition
 from lib.edit_timeline.readout import effective_source_range_us
+from lib.edit_timeline.reframe import effective_reframe
 from lib.edit_timeline.transitions import transition_preset
 
 FINAL_CUT_FPS = 30
@@ -84,6 +85,11 @@ class RenderClip:
     has_audio: bool
     transition_to_next: Transition | None
     media_duration_us: int
+    reframe: ClipReframe | None = None
+    source_fade_in_us: int = 0
+    source_fade_out_us: int = 0
+    source_audio_lead_us: int = 0
+    source_audio_tail_us: int = 0
 
     @property
     def source_out_us(self) -> int:
@@ -107,6 +113,11 @@ def render_clips(clips: Sequence[EditClip], media: Mapping[str, RenderMedia]) ->
                 source_duration_us=source_out - source_in,
                 hold_us=clip.hold_us,
                 source_volume=clip.source_volume,
+                reframe=effective_reframe(clip, unit_media.video_version),
+                source_fade_in_us=clip.source_fade_in_us,
+                source_fade_out_us=clip.source_fade_out_us,
+                source_audio_lead_us=clip.source_audio_lead_us,
+                source_audio_tail_us=clip.source_audio_tail_us,
                 has_audio=unit_media.has_audio,
                 transition_to_next=clip.transition_to_next,
                 media_duration_us=unit_media.duration_us,

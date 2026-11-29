@@ -44,7 +44,7 @@ export function EditTimelinePlayer({
   const segment = plan.segments[playback.index];
   const showVideo = Boolean(segment?.hasVideo);
   const opacity = segment ? transitionOpacity(segment, playback.t) : 1;
-  const hasTransitions = plan.segments.some((item) => item.fadeOut > 0);
+  const hasTransitions = plan.hasTransitions ?? plan.segments.some((item) => item.fadeOut > 0);
   const subtitle = showSubtitles ? subtitleAt(subtitles, playback.t) : null;
   const layout = subtitleLayout(aspect);
   const portrait = aspect === "9:16";

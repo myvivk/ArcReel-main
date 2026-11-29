@@ -311,6 +311,7 @@ MESSAGES = {
     "ad_script_refused": "AI script generation could not be submitted: {reason}",
     "short_drama_import_refused": "Short-drama-factory script import failed: {reason}",
     "short_drama_format_invalid": "Format must be standard, long, or manju",
+    "short_drama_visual_source_stale": "The episode source has changed and the current storyboards use an older revision. Rebuild the mechanical storyboards from the current source, then author their prompts before generating reference materials. Existing storyboards and media are not overwritten automatically.",
     "short_drama_factory_only": "Generate or import the complete short-drama factory artifacts before production",
     "short_drama_source_missing": "This episode has no saved Markdown source",
     "short_drama_source_conflict": "The Markdown source was updated elsewhere; refresh and try again",

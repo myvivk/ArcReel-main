@@ -1658,7 +1658,6 @@ async def execute_shot_grid_task(
             raise ValueError(f"shot grid scene has no shot sequence: {grid.shot_id}") from exc
         # 参考素材按目标视频模型取景：K 帧与资产图共享名额，K 帧是否被当作首尾帧随模型变化。
         budget = await resolve_shot_grid_model_budget(project=project, project_path=project_path, item=shot)
-        model_facts = budget.model.facts_text(grid.rows * grid.cols) if budget.model is not None else None
         if budget.model is not None:
             grid.video_backend = budget.model.backend
         # 参考素材写作 skill 按目标视频模型选择、每次出图前现读：改完下一次生成立即生效。
@@ -1718,10 +1717,10 @@ async def execute_shot_grid_task(
                 style=generation_input.semantics.style,
                 style_description=generation_input.semantics.style_description,
                 scene=shot_scene_text(shot),
-                model_facts=model_facts,
                 reference_skill=reference_skill,
                 anchor_cells=frames,
                 references=frozen.references.visual_references,
+                project=project,
             )
             await asyncio.to_thread(assert_current_artifact_input_claims_usable, project_path, frozen.claims)
             await generator.generate_image_async(

@@ -29,6 +29,7 @@ from lib.artifacts.video_visual_provenance import resolve_video_aspect_ratio
 from lib.bgm.library import BgmSource
 from lib.edit_timeline.bgm import bgm_sources_input
 from lib.edit_timeline.model import BgmClip, EditClip, EditTimelineDocument, TimelineRevision
+from lib.edit_timeline.reframe import effective_reframe
 from lib.final_cut.render_plan import OutputProfile, output_profile_for_aspect_ratio
 from lib.jianying_draft.basis import DraftNarration, DraftUnitBasis, default_draft_narration
 from lib.project.resource_paths import resource_relative_path
@@ -258,6 +259,21 @@ def _clip_input(item: ConsumedClip) -> dict[str, object]:
         },
         "trim": {"in_us": trim.in_us, "out_us": trim.out_us} if trim is not None else None,
         "source_volume": clip.source_volume,
+        **(
+            {"reframe": reframe.model_dump(mode="json")}
+            if (reframe := effective_reframe(clip, item.video.version)) is not None
+            else {}
+        ),
+        **(
+            {"source_fade_in_us": clip.source_fade_in_us, "source_fade_out_us": clip.source_fade_out_us}
+            if clip.source_fade_in_us or clip.source_fade_out_us
+            else {}
+        ),
+        **(
+            {"source_audio_lead_us": clip.source_audio_lead_us, "source_audio_tail_us": clip.source_audio_tail_us}
+            if clip.source_audio_lead_us or clip.source_audio_tail_us
+            else {}
+        ),
         "hold_us": clip.hold_us,
         "transition_to_next": (
             {"type": transition.type.value, "duration_us": transition.duration_us} if transition is not None else None

@@ -2209,6 +2209,9 @@ class API {
           case "project_deleted":
             options.onProjectDeleted?.(payload as unknown as ProjectDeletedPayload);
             break;
+          case "render_progress":
+            options.onRenderProgress?.(payload as unknown as Parameters<NonNullable<ProjectEventStreamOptions["onRenderProgress"]>>[0]);
+            break;
           case "assistant_session_resumed":
             options.onAssistantSessionResumed?.(payload as unknown as AssistantSessionResumedPayload);
             break;

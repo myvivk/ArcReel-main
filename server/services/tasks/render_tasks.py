@@ -8,13 +8,20 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 from lib.edit_timeline.errors import EditTimelineError
+from lib.edit_timeline.model import RevisionAuthor
+from lib.final_cut.auto_edit import prepare_auto_edit
 from lib.final_cut.basis import FINAL_CUT_VARIANTS, FinalCutVariant, final_cut_artifact_path, final_cut_key
 from lib.final_cut.errors import FinalCutError
+from lib.final_cut.progress import RenderProgress
+from lib.final_cut.seam_plan import SeamPlan
 from lib.final_cut.service import FinalCutRender, FinalCutService
+from lib.generation.generation_queue import get_generation_queue
 from lib.generation.generation_result import GenerationAction, GenerationProblem, encode_generation_problem
 from lib.generation.render_lane import RENDER_MEDIA_TYPE
 from lib.jianying_draft.basis import (
@@ -26,6 +33,14 @@ from lib.jianying_draft.basis import (
 )
 from lib.jianying_draft.errors import JianyingDraftError
 from lib.project.project_manager import ProjectManager, get_project_manager
+
+_progress_listener: Callable[[str, str, dict[str, object]], None] | None = None
+
+
+def set_render_progress_listener(listener: Callable[[str, str, dict[str, object]], None] | None) -> None:
+    global _progress_listener
+    _progress_listener = listener
+
 
 RENDER_FINAL_CUT_TASK_TYPE = "render_final_cut"
 RENDER_JIANYING_DRAFT_TASK_TYPE = "render_jianying_draft"
@@ -128,15 +143,74 @@ async def execute_final_cut_task(task: dict[str, Any], projects: ProjectManager)
     from server.services.presentation.timeline_units import TimelineUnitMaterials
 
     payload: Mapping[str, Any] = task.get("payload") or {}
+    automatic = payload.get("auto_edit")
+    in_render: list[bool] = [False]
+    previous_stage: list[str] = []
+    stage_started: list[str] = []
+    last_write: list[float] = []
+    previous_operation: list[tuple[int | None, tuple[str, ...]]] = []
+
+    async def report(update: RenderProgress) -> None:
+        if automatic:
+            update = replace(
+                update,
+                workflow="auto_edit",
+                stage="prepare_render" if in_render[0] and update.stage == "prepare" else update.stage,
+            )
+        now = monotonic()
+        changed = not previous_stage or previous_stage[0] != update.stage
+        if changed:
+            previous_stage[:] = [update.stage]
+            stage_started[:] = [datetime.now(UTC).isoformat()]
+        elif (
+            last_write
+            and now - last_write[0] < 1
+            and previous_operation == [(update.segment, update.active_units)]
+            and (update.completed is None or update.completed != update.total)
+        ):
+            return
+        payload = {
+            **update.as_dict(),
+            "stage_started_at": stage_started[0],
+            "reported_at": datetime.now(UTC).isoformat(),
+        }
+        await get_generation_queue().update_progress(str(task["task_id"]), payload)
+        if _progress_listener is not None:
+            _progress_listener(str(task["project_name"]), str(task["task_id"]), payload)
+        last_write[:] = [now]
+        previous_operation[:] = [(update.segment, update.active_units)]
+
     revision = payload.get("revision")
+    report_data: dict[str, Any] | None = None
+    expected_versions: dict[str, int] | None = None
+    if automatic:
+        if not isinstance(revision, int):
+            raise ValueError("Automatic editing requires a frozen revision")
+        await report(RenderProgress(stage="prepare", workflow="auto_edit"))
+        revision, report_data, expected_versions = await prepare_auto_edit(
+            projects,
+            str(task["project_name"]),
+            str(payload["timeline_id"]),
+            revision=revision,
+            author=RevisionAuthor(kind=automatic["author_kind"], user_id=str(task["user_id"])),
+            bgm_id=automatic.get("bgm_id"),
+            seam_plan=SeamPlan.model_validate(automatic["seam_plan"]) if automatic.get("seam_plan") else None,
+            progress=report,
+        )
+    in_render[0] = True
     result = await FinalCutService(projects, unit_materials=TimelineUnitMaterials(projects)).render(
         str(task["project_name"]),
         str(payload["timeline_id"]),
         revision=revision if isinstance(revision, int) else None,
         narration=payload["narration"],
         subtitles=payload["subtitles"],
+        progress=report,
+        expected_video_versions=expected_versions,
     )
-    return final_cut_task_result(result)
+    value = final_cut_task_result(result)
+    if report_data is not None:
+        value["auto_edit"] = report_data
+    return value
 
 
 async def execute_jianying_draft_task(task: dict[str, Any], projects: ProjectManager) -> dict[str, Any]:

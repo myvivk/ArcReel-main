@@ -368,17 +368,9 @@ def build_asset_router(
             context = collect_asset_context(
                 manager.get_project_path(project_name), project, asset_type, entry_name, entry
             )
-        except Exception:
-            logger.exception("ai-fill context gathering failed; falling back to empty context")
-            context = {
-                "title": project.get("title") or "",
-                "premise": project.get("premise") or project.get("logline") or "",
-                "existing": {k: entry.get(k) for k in ("description", "voice_style", ALIASES_FIELD, DERIVATIVES_FIELD)},
-                "episode_excerpts": [],
-                "other_excerpts": [],
-                "script_source": [],
-                "story_plan": [],
-            }
+        except Exception as exc:
+            logger.exception("ai-fill context gathering failed")
+            raise HTTPException(status_code=500, detail=_t("internal_server_error")) from exc
         try:
             parsed = await generate_asset_fill(project_name, asset_type, entry_name, context)
         except TextOutputTruncatedError as exc:

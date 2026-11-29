@@ -105,6 +105,7 @@ from server.routers import auth as auth_router
 from server.services.project.episode_id_records import recorded_episode_ids_on
 from server.services.project.project_events import ProjectEventService
 from server.services.tasks.generation_tasks import execute_generation_task
+from server.services.tasks.render_tasks import set_render_progress_listener
 from server.services.tasks.resume_executor import execute_resume_video_task
 
 
@@ -494,6 +495,7 @@ async def lifespan(app: FastAPI):
     project_event_service = ProjectEventService(PROJECT_ROOT, data_root=layout.root)
     app.state.project_event_service = project_event_service
     await project_event_service.start()
+    set_render_progress_listener(project_event_service.publish_render_progress)
     logger.info("ProjectEventService 已启动")
     assistant.assistant_service.session_manager.set_autonomous_turn_listener(
         project_event_service.publish_assistant_session_resumed
@@ -503,6 +505,7 @@ async def lifespan(app: FastAPI):
         yield
 
     # Shutdown
+    set_render_progress_listener(None)
     assistant.assistant_service.session_manager.set_autonomous_turn_listener(None)
     project_event_service = getattr(app.state, "project_event_service", None)
     if project_event_service:

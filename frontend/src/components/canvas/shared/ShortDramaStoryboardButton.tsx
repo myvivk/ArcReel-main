@@ -218,7 +218,7 @@ function ShortDramaStoryboardAction({
       : "";
     const prompt =
       `请用 plan_short_drama_storyboards 为第 ${episode} 集执行机械分镜（不调用模型）。${scope}${risk}` +
-      ` 分镜结构落盘后，下一步用 generate_episode_script 编写分镜提示词；不要自己改 scripts/episode_${episode}.json；完成后刷新计划、汇报并结束本轮。`;
+      ` 仅执行机械分镜，不调用 generate_episode_script、不编写分镜提示词；不要自己改 scripts/episode_${episode}.json；分镜结构落盘后刷新计划、汇报并结束本轮。`;
     useAssistantStore.getState().setInput(prompt);
     useAppStore.getState().setAssistantPanelOpen(true);
   };

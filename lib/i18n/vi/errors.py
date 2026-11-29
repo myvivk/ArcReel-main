@@ -311,6 +311,7 @@ MESSAGES = {
     "ad_script_refused": "Không thể gửi yêu cầu tạo kịch bản bằng AI: {reason}",
     "short_drama_import_refused": "Nhập kịch bản short-drama-factory thất bại: {reason}",
     "short_drama_format_invalid": "Định dạng phải là standard, long hoặc manju",
+    "short_drama_visual_source_stale": "Nguồn tập đã thay đổi; phân cảnh hiện tại dùng phiên bản cũ. Hãy chia lại phân cảnh từ nguồn hiện tại rồi biên soạn lời nhắc trước khi tạo tư liệu tham chiếu. Phân cảnh và media hiện có không bị tự động ghi đè.",
     "short_drama_factory_only": "Hãy tạo hoặc nhập đầy đủ sản phẩm của xưởng phim ngắn trước khi sản xuất",
     "short_drama_source_missing": "Tập này chưa có nguồn Markdown đã lưu",
     "short_drama_source_conflict": "Nguồn Markdown đã được cập nhật ở nơi khác; hãy làm mới và thử lại",

@@ -61,7 +61,7 @@ if get_args(AssetType) != ALL_TYPES:
     raise RuntimeError("AssetType 须与 ASSET_SPECS 的资产类型逐项一致")
 
 _EPISODE_ID_DESCRIPTION = (
-    "集 ID；给出时只覆盖这一集正式脚本引用的资产（含商品与衍生，衍生连带其本体），与 Web 集层的批量生成同一范围。"
+    "集 ID；给出时只覆盖这一集源稿、分集规划或正式脚本引用的已登记资产（含商品与衍生，衍生连带其本体），与 Web 集层的批量生成同一范围。"
     "不能与 type / names 同时使用"
 )
 
@@ -107,11 +107,26 @@ async def list_pending_assets(
         where = f"{describe_episode_for_agent(project, value.episode_id)}引用的" if value.episode_id is not None else ""
         types = (value.type,) if value.type else ALL_TYPES
         lines: list[str] = []
+        if plan.episode_references is not None:
+            lines.append(f"本集已关联资产（含已有图，共 {len(plan.episode_references)} 项）：")
+            lines.extend(
+                f"  {ref.asset_type}/{ref.name}"
+                for ref in sorted(plan.episode_references, key=lambda item: (item.asset_type, item.name))
+            )
+            if not plan.episode_references:
+                lines.append("  无；不能据此认定本集不需要资产。")
+            if plan.unregistered_assets:
+                lines.append("本集显式清单中未关联的名称（先核对已有资产身份；不会自动登记或生成）：")
+                lines.extend(
+                    f"  {ref.asset_type}/{ref.name}"
+                    for ref in sorted(plan.unregistered_assets, key=lambda item: (item.asset_type, item.name))
+                )
+                lines.append("关联尚未完整；不要将缺图列表为空视为资产准备完成。")
         for asset_type in types:
             label = ASSET_SPECS[asset_type].label_zh
             of_type = [unit_id for unit_id in pending if plan.units[unit_id].asset_type == asset_type]
             if not of_type:
-                lines.append(f"✅ 项目 '{scope.project_name}' {where}{label}都已有资产图")
+                lines.append(f"项目 '{scope.project_name}' {where}已关联{label}无待生成图片")
                 continue
             lines.append(f"\n📋 {where}待生成的{label} ({len(of_type)} 个):")
             for unit_id in of_type:
@@ -119,7 +134,12 @@ async def list_pending_assets(
                 kind = f"（{unit.owner} 的衍生）" if unit.is_derivative else ""
                 generating = "（生成中）" if unit_id in plan.generating else ""
                 lines.append(f"  {_EMOJI[asset_type]} {unit.name}{kind}{generating} — {_preview(unit.description)}")
-        if not value.type and not pending:
+        if (
+            not value.type
+            and not pending
+            and not plan.unregistered_assets
+            and (plan.episode_references is None or plan.episode_references)
+        ):
             lines.append(f"\n✅ 项目 '{scope.project_name}' {where}资产均已有资产图")
         return ToolOutcome(value="\n".join(lines))
     except AssetBatchEpisodeNotFound as exc:

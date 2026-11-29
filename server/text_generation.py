@@ -244,9 +244,9 @@ async def generate_episode_script(
         # 校验没过不是调用失败：不结束会话，把逐条缺陷交还 Agent，由用户决定是否继续返修。
         details = "\n".join(f"- {entry_id or '整批'}：{reason}" for entry_id, reason in exc.failures)
         return TextGenerationResult(
-            "⛔ 分镜提示词未写入：自动返修后仍有条目未通过校验。\n"
+            "⛔ 分镜提示词未写入：条目存在空内容或无效资产引用。\n"
             f"{details}\n"
-            "已停止自动返修。请把上面的缺陷逐条告诉用户，由用户决定是否继续返修；"
+            "未自动返修。请告知上述写入问题；"
             "用户同意后，用 entry_ids 点名这些条目并传 rewrite=true（已有提示词会先返回覆盖确认）。"
         )
     except PromptOverwriteRequired as exc:
@@ -273,7 +273,7 @@ async def generate_episode_script(
     rewritten_note = "、".join(rewritten)
     # 校验必须在回执里自证：用户与 Agent 都不该只看到「已写入」而不知道跑过哪些门。
     validation_note = (
-        "\n   已通过：标准分镜提示词 lint、动态时间轴/承接/资产校验、八维质量评测（动作密度、物理可行性、空间调度）"
+        "\n   已通过：输出结构、条目对应与资产引用校验；未执行生成后模型审查或自动返修"
         if "image_prompt" in written_fields
         else ""
     )

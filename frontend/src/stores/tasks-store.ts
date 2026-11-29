@@ -303,7 +303,14 @@ export const useTasksStore = create<TasksState>((set, get) => {
       set((s) => {
         // 传函数时按写入那一刻的快照求值：先读 getState() 再传数组，会把这两步之间到达的
         // SSE 更新整份覆盖掉。
-        const next = typeof tasks === "function" ? tasks(s.tasks) : tasks;
+        const incoming = typeof tasks === "function" ? tasks(s.tasks) : tasks;
+        const previousById = new Map(s.tasks.map((task) => [task.task_id, task]));
+        const next = incoming.map((task) => {
+          const previous = previousById.get(task.task_id);
+          if (!previous?.progress || (task.status !== "running" && task.status !== "queued")) return task;
+          if (Date.parse(previous.progress.reported_at) <= Date.parse(task.updated_at)) return task;
+          return { ...task, status: previous.status, progress: previous.progress, updated_at: previous.updated_at };
+        });
         return {
           tasks: next,
           optimisticActive: pruneSupersededOptimistic(next, s.optimisticActive),

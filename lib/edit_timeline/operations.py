@@ -28,6 +28,7 @@ from lib.edit_timeline.model import (
     DEFAULT_SOURCE_VOLUME,
     VOICEOVER_SOURCE_VOLUME,
     BgmClip,
+    ClipReframe,
     ClipTrim,
     EditClip,
     EditTimelineContent,
@@ -113,10 +114,38 @@ class SetTrim(_Operation):
     trim: TrimSpec | None = Field(description="新的入出点；null 表示取消截取、整段使用")
 
 
+class ReframeSpec(_Operation):
+    source_in: FiniteFloat = Field(ge=0, description="重新取景的源视频区间起点，秒；通常从片头或内部切镜开始")
+    source_out: FiniteFloat = Field(gt=0, description="区间终点，秒；通常在内部切镜或片尾结束，避免镜头中途突然缩放")
+    zoom: FiniteFloat = Field(ge=1, le=2, description="固定放大倍数 1–2；根据实际画面决定，不强制所有接缝放大")
+    x: FiniteFloat = Field(default=0.5, ge=0, le=1, description="裁切窗口横向位置，0 左、0.5 中、1 右")
+    y: FiniteFloat = Field(default=0.5, ge=0, le=1, description="裁切窗口纵向位置，0 上、0.5 中、1 下")
+
+
+class SetReframe(_Operation):
+    op: Literal["set_reframe"]
+    clip: str = _CLIP
+    reframe: ReframeSpec | None = Field(description="非破坏性局部重新取景；不改对白、源视频和时长；null 清除")
+
+
 class SetVolume(_Operation):
     op: Literal["set_volume"]
     clip: str = _CLIP
     volume: FiniteFloat = Field(description="原声音量，线性倍数 0–1，不支持放大")
+
+
+class SetAudioBridge(_Operation):
+    op: Literal["set_audio_bridge"]
+    clip: str = _CLIP
+    lead: FiniteFloat = Field(ge=0, le=2, description="J-cut：使用画面入点之前的原声，提前进入，秒，0–2")
+    tail: FiniteFloat = Field(ge=0, le=2, description="L-cut：使用画面出点之后的原声，继续播放，秒，0–2")
+
+
+class SetAudioFades(_Operation):
+    op: Literal["set_audio_fades"]
+    clip: str = _CLIP
+    fade_in: FiniteFloat = Field(ge=0, le=2, description="原声淡入，秒，0–2")
+    fade_out: FiniteFloat = Field(ge=0, le=2, description="原声淡出，秒，0–2")
 
 
 class SetHold(_Operation):
@@ -184,6 +213,9 @@ type TimelineOperation = Annotated[
     | MoveClip
     | SetTrim
     | SetVolume
+    | SetReframe
+    | SetAudioFades
+    | SetAudioBridge
     | SetHold
     | SetReason
     | SetTransition
@@ -401,9 +433,48 @@ class _Batch:
                 position = self._position(index, clip_id)
                 trim = self._trim(index, clip_id, self.clips[position].unit_id, spec)
                 self._replace(index, position, trim=trim)
+            case SetReframe(clip=clip_id, reframe=spec):
+                position = self._position(index, clip_id)
+                value = None
+                if spec is not None:
+                    trim = self._trim(
+                        index,
+                        clip_id,
+                        self.clips[position].unit_id,
+                        TrimSpec(source_in=spec.source_in, source_out=spec.source_out),
+                    )
+                    assert trim is not None
+                    value = ClipReframe(
+                        in_us=round(spec.source_in * 1_000_000),
+                        out_us=min(
+                            round(spec.source_out * 1_000_000),
+                            self._current_video(index, clip_id, self.clips[position].unit_id)[1],
+                        ),
+                        basis_version=trim.basis_version,
+                        zoom=spec.zoom,
+                        x=spec.x,
+                        y=spec.y,
+                    )
+                self._replace(index, position, reframe=value)
             case SetVolume(clip=clip_id, volume=volume):
                 position = self._position(index, clip_id)
                 self._replace(index, position, source_volume=self._volume(index, clip_id, volume))
+            case SetAudioBridge(clip=clip_id, lead=lead, tail=tail):
+                position = self._position(index, clip_id)
+                self._replace(
+                    index,
+                    position,
+                    source_audio_lead_us=round(lead * 1_000_000),
+                    source_audio_tail_us=round(tail * 1_000_000),
+                )
+            case SetAudioFades(clip=clip_id, fade_in=fade_in, fade_out=fade_out):
+                position = self._position(index, clip_id)
+                self._replace(
+                    index,
+                    position,
+                    source_fade_in_us=round(fade_in * 1_000_000),
+                    source_fade_out_us=round(fade_out * 1_000_000),
+                )
             case SetHold(clip=clip_id, hold=hold):
                 position = self._position(index, clip_id)
                 self._replace(index, position, hold_us=self._hold(index, clip_id, hold))
@@ -792,9 +863,13 @@ __all__ = [
     "InsertClip",
     "MoveClip",
     "PlaceNarration",
+    "ReframeSpec",
+    "SetAudioBridge",
+    "SetAudioFades",
     "SetBgm",
     "SetHold",
     "SetReason",
+    "SetReframe",
     "SetTransition",
     "SetTrim",
     "SetVolume",

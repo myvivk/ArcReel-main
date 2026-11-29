@@ -38,4 +38,4 @@ def require_factory_script(
     if not source.strip() or not isinstance(metadata, Mapping):
         raise ConflictError("short_drama_factory_only")
     if metadata.get("source_revision") != hashlib.sha256(source).hexdigest():
-        raise ConflictError("short_drama_factory_only")
+        raise ConflictError("short_drama_visual_source_stale")

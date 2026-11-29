@@ -21,12 +21,14 @@ import { formatRelativeTime, isJustNow } from "@/utils/date-format";
 import type { PreviewAspect } from "@/utils/preview-aspect";
 
 import { ClipInspector, ISSUE_LIST_HEADING_ID, IssueList } from "./EditTimelineDetails";
+import { ActiveRenderTasks } from "./ActiveRenderTasks";
 import { EditTimelineMenu } from "./EditTimelineMenu";
 import { EditTimelinePlayer } from "./EditTimelinePlayer";
 import { EditTimelineTracks } from "./EditTimelineTracks";
 import { buildPlaybackPlan, locate, type PlaybackPlan, type PlaybackSegment } from "./playback-schedule";
 import {
   bgmPlacements,
+  sourceAudioPlacements,
   narrationPlacements,
   narrationSpans,
   placeSubtitles,
@@ -271,6 +273,7 @@ export function EditTimelineView({
         })}
       </div>
 
+      <ActiveRenderTasks projectName={projectName} timelineId={selected.id} episode={episode} />
       <div
         role="tabpanel"
         id={panelId}
@@ -339,7 +342,7 @@ function TimelinePreview({
   );
   // 音频摆放与旁白配音地址同样按内容去重，内容不变的刷新不打断正在播放的音频。
   const audioJson = useMemo(
-    () => JSON.stringify([...narrationPlacements(readout, media), ...bgmPlacements(readout, media)]),
+    () => JSON.stringify([...narrationPlacements(readout, media), ...bgmPlacements(readout, media), ...sourceAudioPlacements(readout, media)]),
     [readout, media],
   );
   const audio = useMemo(() => JSON.parse(audioJson) as AudioPlacement[], [audioJson]);
@@ -350,15 +353,21 @@ function TimelinePreview({
           (media?.units ?? []).flatMap((unit) => (unit.narration_audio ? [[unit.unit_id, unit.narration_audio]] : [])),
         ),
         bgm: Object.fromEntries((media?.bgm ?? []).map((item) => [item.bgm_id, item.path])),
+        source: Object.fromEntries(readout.clips.map((clip) => [clip.unit_id, clip.video_version])),
       }),
-    [media],
+    [media, readout],
   );
   const audioUrl = useMemo(() => {
     const sources = JSON.parse(audioSourcesJson) as {
       narration: Record<string, EditPreviewNarrationAudio>;
       bgm: Record<string, string>;
+      source: Record<string, number | null>;
     };
     return (placement: AudioPlacement) => {
+      if (placement.kind === "source") {
+        const version = sources.source[placement.sourceId];
+        return version != null ? API.getFileUrl(projectName, unitVideoPath(referenceVideo, placement.sourceId), version) : null;
+      }
       // BGM 按字节登记（bgm/{随机 id}）、文件不再改写，地址本身就唯一，显式不带版本号。
       if (placement.kind === "bgm") {
         const path = sources.bgm[placement.sourceId];
@@ -367,7 +376,7 @@ function TimelinePreview({
       const source = sources.narration[placement.sourceId];
       return source ? API.getFileUrl(projectName, source.path, source.version) : null;
     };
-  }, [audioSourcesJson, projectName]);
+  }, [audioSourcesJson, projectName, referenceVideo]);
   const playback = useTimelinePlayback(plan, sourceUrl, audio, audioUrl);
   const narration = useMemo(() => narrationSpans(readout, ttsNarration), [readout, ttsNarration]);
   const subtitles = useMemo(() => placeSubtitles(readout, plan, media), [readout, plan, media]);

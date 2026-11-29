@@ -19,6 +19,8 @@ knowledge_base:
         applyTo: "frontend/src/**"
       - files: "docs/standards/general.md"
         applyTo: "**"
+      - files: "docs/standards/production-stages.md"
+        applyTo: "lib/script/**,lib/project/**,lib/workflow/**,lib/generation/**,lib/prompts/**,lib/final_cut/**,lib/edit_timeline/**,lib/short_drama_ingest.py,server/agent_toolset/**,server/media_tools/**,server/services/**,server/routers/**,server/text_generation.py,frontend/src/actions/**,frontend/src/components/canvas/**,frontend/src/components/workflow/**,agent_runtime_profile/**"
       - files: "docs/standards/providers.md"
         applyTo: "lib/backends/**,lib/custom_provider/**,lib/config/**,lib/billing/**,lib/agent/agent_provider_catalog.py,lib/prompts/prompt_builders*.py,agent_runtime_profile/**,docs/api-docs/**"
       - files: "docs/standards/testing.md"

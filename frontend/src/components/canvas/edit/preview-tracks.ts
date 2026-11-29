@@ -13,7 +13,7 @@ import type { PlaybackPlan } from "./playback-schedule";
 /** 一段按全局时间播放的音频：全局区间 `[start, end)`，在 `start` 时刻对应源音频的 `sourceIn`。 */
 export interface AudioPlacement {
   id: string;
-  kind: "narration" | "bgm";
+  kind: "narration" | "bgm" | "source";
   /** 旁白为视频单元 ID，BGM 为 BGM ID。 */
   sourceId: string;
   start: number;
@@ -167,13 +167,17 @@ export function placeSubtitles(
       }
       continue;
     }
+    const audio = clip.source_audio;
+    const sourceIn = audio?.source_in ?? segment.sourceIn;
+    const sourceOut = audio?.source_out ?? segment.sourceOut;
+    const timelineStart = audio?.start ?? segment.start;
     for (const cue of unit.subtitles) {
-      const start = Math.max(cue.start, segment.sourceIn);
-      const end = Math.min(cue.start + cue.duration, segment.sourceOut);
+      const start = Math.max(cue.start, sourceIn);
+      const end = Math.min(cue.start + cue.duration, sourceOut);
       if (end > start) {
         placed.push({
-          start: round(segment.start + start - segment.sourceIn),
-          end: round(segment.start + end - segment.sourceIn),
+          start: round(timelineStart + start - sourceIn),
+          end: round(timelineStart + end - sourceIn),
           text: cue.text,
         });
       }
@@ -215,4 +219,21 @@ export function subtitleLayout(aspect: PreviewAspect): SubtitleLayout {
     centerFromTopPercent: round(50 + offset * 50),
     maxWidthPercent: portrait ? 82 : 60,
   };
+}
+
+/** Independent source audio placements for J-cuts and L-cuts. */
+export function sourceAudioPlacements(readout: EditTimelineReadout, media: EditTimelinePreviewMedia | null): AudioPlacement[] {
+  const providerAudio = new Map((media?.units ?? []).map((unit) => [unit.unit_id, unit.provider_audio]));
+  return readout.clips.flatMap((clip) => {
+    const audio = clip.source_audio;
+    if (!audio || clip.status !== "ready" || providerAudio.get(clip.unit_id) === false || audio.start >= readout.duration) return [];
+    const end = Math.min(audio.end, readout.duration);
+    const length = end - audio.start;
+    if (length <= 0) return [];
+    const total = audio.fade_in + audio.fade_out;
+    const scale = total > length ? length / total : 1;
+    return [{ id: `source:${clip.id}`, kind: "source" as const, sourceId: clip.unit_id,
+      start: audio.start, end, sourceIn: audio.source_in, volume: clip.source_volume,
+      fadeIn: audio.fade_in * scale, fadeOut: audio.fade_out * scale }];
+  });
 }

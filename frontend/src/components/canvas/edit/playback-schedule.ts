@@ -16,6 +16,9 @@ export interface PlaybackSegment {
   sourceOut: number;
   /** 播放音量：片段原声音量乘以生成时的供应商原声开关（关闭为 0）。 */
   sourceVolume: number;
+  reframe?: EditClip["reframe"];
+  sourceFadeIn?: number;
+  sourceFadeOut?: number;
   /** 视频单元的 current 视频版本；换版本后源素材随之变化。 */
   videoVersion: number | null;
   /** 没有可用视频的片段按编排时长占位，只走时钟，不装载视频。 */
@@ -28,6 +31,7 @@ export interface PlaybackSegment {
 export interface PlaybackPlan {
   segments: PlaybackSegment[];
   duration: number;
+  hasTransitions?: boolean;
 }
 
 export interface PlaybackLocation {
@@ -73,7 +77,10 @@ function segmentOf(clip: EditClip, providerAudio: boolean): PlaybackSegment {
     end: round(clip.start + clip.duration),
     sourceIn,
     sourceOut: round(sourceIn + pictureLength),
-    sourceVolume: providerAudio ? clip.source_volume : 0,
+    sourceVolume: providerAudio && !clip.source_audio ? clip.source_volume : 0,
+    reframe: clip.reframe,
+    sourceFadeIn: clip.source_fade_in ?? 0,
+    sourceFadeOut: clip.source_fade_out ?? 0,
     videoVersion: clip.video_version,
     hasVideo,
     fadeIn: 0,
@@ -93,14 +100,16 @@ export function buildPlaybackPlan(readout: EditTimelineReadout, media: EditTimel
   clips.forEach((clip, index) => {
     const next = segments[index + 1];
     if (!clip.transition_to_next || !next) return;
+    // A dissolve needs two images; fading one video over the black stage creates a false blackout.
+    if (clip.transition_to_next.type === "dissolve") return;
     const half = round(clip.transition_to_next.duration / 2);
     segments[index].fadeOut = half;
     next.fadeIn = half;
   });
-  return { segments, duration: readout.duration };
+  return { segments, duration: readout.duration, hasTransitions: clips.slice(0, -1).some((clip) => clip.transition_to_next !== null) };
 }
 
-/** 转场用透明度渐变近似：切点前淡出、切点后淡入，切点上全黑。 */
+/** 已设置的单画面淡出淡入用透明度近似；叠化不走此路径。 */
 export function transitionOpacity(segment: PlaybackSegment, t: number): number {
   let opacity = 1;
   if (segment.fadeIn > 0) opacity = Math.min(opacity, (t - segment.start) / segment.fadeIn);
@@ -172,4 +181,15 @@ export function advancePlayhead(
   if (next >= plan.segments.length) return { index: state.index, t: plan.duration, ended: true, holding: false };
   const nextSegment = plan.segments[next];
   return { index: next, t: nextSegment.start, ended: false, holding: holdingAt(nextSegment, nextSegment.start) };
+}
+
+/** Source audio fades share the picture source window; held tail frames stay silent. */
+export function sourceAudioGain(segment: PlaybackSegment, at: number): number {
+  const length = segment.sourceOut - segment.sourceIn;
+  const offset = at - segment.start;
+  if (offset < 0 || offset >= length) return 0;
+  let envelope = 1;
+  if (segment.sourceFadeIn) envelope = Math.min(envelope, offset / segment.sourceFadeIn);
+  if (segment.sourceFadeOut) envelope = Math.min(envelope, (length - offset) / segment.sourceFadeOut);
+  return Math.max(0, Math.min(1, envelope * segment.sourceVolume));
 }

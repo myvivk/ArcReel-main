@@ -101,7 +101,7 @@ def generation_tool(
 LIST_PENDING_ASSETS = ToolDeclaration(
     name="list_pending_assets",
     description=(
-        "列出工厂项目中尚无资产图的角色、场景与道具（名称与描述摘要）；type 省略则汇总全部类型。只读，无副作用。"
+        "列出工厂项目中尚无资产图的角色、场景与道具（名称与描述摘要）；type 省略则汇总全部类型。按 episode_id 查询还返回本集完整已关联清单（含已有图）与显式清单未关联名称；缺图为空不代表关联完整。只读，无副作用。"
         "项目数据升级失败时返回 project_migration_failed problem；按其明细修复后调用 retry_project_migration。"
     ),
     request_model=ListPendingAssetsRequest,
@@ -114,6 +114,7 @@ GENERATE_ASSETS = generation_tool(
     name="generate_assets",
     description=(
         "批量生成角色 / 场景 / 道具的资产图（付费生成，图片写入项目）。"
+        "调用前执行 generate-assets skill 的生成前准备；恢复登记、补图和重生都按当前设定整理 description，本工具只生图，不会自动修正描述。"
         "多个类型的资产纳入同一批次；只补缺图时，已失效但可用的旧图会被复用，不会自动重生。"
         "缺少 description 的资产逐个记为 blocked。"
         "终态结果的 generation_result 按 requested / succeeded / failed / blocked 逐 ID 给出结局，"

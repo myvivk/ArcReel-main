@@ -4,7 +4,7 @@
 四类文档的落盘位置与读取口径**只在这里定义**——本集资产抽取（登记完整性）与资产描述
 AI 生成（补漏跨集背景）共用这一份，避免各处各读一份。
 
-- 人物圣经（``character-bible``）：``【角色】：名字`` 起的整段，按角色取段。
+- 人物圣经（``character-bible``）：``【角色】：名字`` 或 Markdown 人物标题起的整段，按角色取段。
 - 全剧大纲（``series-outline``）：全局设定与场景名行，命中资产名的行。
 - 连续性台账（``continuity-ledger``）：跨集一致性约束，命中资产名的行。
 - 分集规划（``episode-plan``）：本集叙事规划与资产预期，命中资产名的行；文档按 ``第 N 集``
@@ -55,6 +55,7 @@ _MARKER_LIMIT = 8
 _HIT_LINE_LIMIT = 6
 
 _CHARACTER_ROLE_RE = re.compile(r"^\s*【角色】[：:]\s*(.+)$")
+_BIBLE_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*#*\s*$")
 _EPISODE_HEADER_RE = re.compile(r"^\s*(?:#{1,6}\s*)?第\s*[【\[]?\s*([0-9]+)\s*[】\]]?\s*集")
 _EPISODE_PLAN_FILE_RE = re.compile(r"episode_(\d+)\.plan\.md")
 
@@ -167,22 +168,26 @@ def factory_authoring_context(project_dir: Path, episode: int) -> str:
 
 
 def _bible_section(bible: str, name: str) -> str:
-    """人物圣经里 ``【角色】：名字`` 起到下一个角色前的整段。"""
-
+    """人物圣经的角色标记或 Markdown 人物标题起，到下一同级标题前的整段。"""
     lines = bible.splitlines()
-    collected: list[str] = []
     start: int | None = None
+    level: int | None = None
     for index, line in enumerate(lines):
-        match = _CHARACTER_ROLE_RE.match(line)
-        if not match:
+        role = _CHARACTER_ROLE_RE.match(line)
+        heading = _BIBLE_HEADING_RE.match(line)
+        if role is None and heading is None:
             continue
+        heading_level = len(heading.group(1)) if heading is not None else None
         if start is not None:
-            collected.append("\n".join(lines[start:index]).strip())
-        raw_name = re.split(r"[（(]", match.group(1), maxsplit=1)[0].strip()
-        start = index if raw_name == name else None
-    if start is not None:
-        collected.append("\n".join(lines[start:]).strip())
-    return collected[0] if collected else ""
+            if heading_level is not None and level is not None and heading_level > level:
+                continue
+            return "\n".join(lines[start:index]).strip()
+        title = role.group(1) if role is not None else heading.group(2) if heading is not None else ""
+        raw_name = re.split(r"[｜|（(]", title, maxsplit=1)[0].strip()
+        if raw_name == name:
+            start = index
+            level = heading_level
+    return "\n".join(lines[start:]).strip() if start is not None else ""
 
 
 def _hits(text: str, name: str, limit: int = _HIT_LINE_LIMIT) -> list[str]:

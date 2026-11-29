@@ -575,6 +575,10 @@ class GenerationQueue:
         async with self._task_repo() as repo:
             return await repo.list_orphan_tasks_on_start()
 
+    async def update_progress(self, task_id: str, progress: dict[str, Any]) -> None:
+        async with self._task_repo() as repo:
+            await repo.update_progress(task_id, progress)
+
     async def persist_provider_job_id(
         self,
         task_id: str,

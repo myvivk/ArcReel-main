@@ -5,6 +5,8 @@ description: 用户点名生成或重做工厂分镜的独立视觉图时使用�
 
 # 生成分镜图
 
+先读 `.claude/references/asset-state-handoff.md`，检查同一资产的展示视图与实际实体数量、固定外观与剧情状态。新任务把相关数量、状态、已给定文字写入本镜正文；评测或沿用旧内容时只报告缺口，不自动改稿、改图或确认状态。
+
 先读 `.claude/references/production-quality.md`。确认前用 `inspect_reference_materials` 核对真实图片，检查时代与服装正确性、状态前后关系、空间终点和跨镜接缝；通过后才确认绑定，confirmed 本身不是语义验收。
 
 通过生成队列创建工厂分镜图，画面比例来自项目设置。只接受来源一致的工厂机械分镜结构。
@@ -67,15 +69,13 @@ legacy 留证，不参与出图。要改画面，先改 `image_prompt.scene`（`
 
 1. **加载项目和剧本** — 确认所有角色都有 `character_sheet` 图像
 2. **生成分镜图** — MCP 工具校验工厂来源和资产引用，按相邻关系串联依赖任务
-3. **审核检查点** — 展示每张分镜图，用户可批准、要求重新生成，或要求编辑；连续性判据见
-   `review-reference-material/references/continuity-rubric.md`
+3. **交付** — 展示生成结果。仅在用户明确要求独立审查或修改已有图片时，才执行对应评测、编辑或重新生成；普通生成不追加审查、评分或自动返修。
 4. **更新剧本** — 正式生成 / 重新生成后更新 `storyboard_image` 路径和场景状态；
    `edit_images` 的编辑产物走版本历史，不改 `image_prompt`，也不改正式 `storyboard_image`
 
 ## 审核检查点：编辑 vs 重新生成
 
-先按 `review-reference-material/references/continuity-rubric.md` 打分：低于 60 的维度如果是局部问题
-（手、背景杂物、单格光线）走编辑；如果是构图、身份、接缝或跨格问题走重新生成。
+用户明确要求修改已有图片时，按其指出的问题选择编辑或重新生成；不自动评分或追加返修。独立评测只在用户明确要求时使用 `review-reference-material/references/continuity-rubric.md`。
 
 - **只想改局部**（如某个分镜的手部畸形、背景杂物、光线偏差），且构图/角色一致性满意 →
   用 `mcp__arcreel__edit_images({"resource_type": "storyboard", "script_file": "episode_1.json", "edits": [{"id": "E1S05", "instruction": "去掉背景里多余的路人"}]})`
@@ -90,13 +90,12 @@ legacy 留证，不参与出图。要改画面，先改 `image_prompt.scene`（`
 MCP 工具自动处理以下参考图传入，无需手动指定：
 - **character_sheet**：场景中出场角色的资产图，保持外貌一致
 - **scene_sheet / prop_sheet**：场景中出现的场景 / 道具资产图
-- **上一张分镜图**：相邻片段默认引用，排在参考图列表最后，只参考构图与色调
-- 当片段标记 `segment_break=true` 时，跳过上一张分镜图参考
+- **项目画风锚图**：项目已配置时附带，只参考色温、质感与光线
+- 分镜图与宫格图不自动附带上一镜整图或宫格末格
 
-参考图对模型是按顺序排列的图数组，prompt 用「图N」指认角色 / 场景 / 道具资产图，
-上一张分镜图最后：
+参考图对模型是按顺序排列的图数组，prompt 用「图N」指认角色 / 场景 / 道具资产图：
 - 生成端在 `Style` 与 `Scene` 之间插一行 `Reference_Images` 类型声明，例如
-  `图1、图2为角色参考图；图3为场景参考图；图4为上一分镜图，只参考构图与色调。`
+  `图1、图2为角色资产图；表情、姿态与动作按当前分镜呈现；图3为场景参考图。`
 - `image_prompt.scene` 里用 `@[登记名]` 指认资产（衍生形态写 `@[角色/衍生]`），生成端按上述编号把它换成对应的「图N」；
   该名字须同时写进条目的引用字段（`characters_in_scene` / `scenes` / `props`），参考图只由引用字段决定，`@[]` 不会额外带图
 - 未登记或不在引用字段里的 `@[名称]` 按名字原样发送；`generate_episode_script` / `patch_episode_script` 的回执 `warnings` 会列出这类引用，按提示补登记或补引用字段后重新生成
@@ -107,7 +106,7 @@ MCP 工具自动处理以下参考图传入，无需手动指定：
 
 ```
 Style: [项目 style]
-Reference_Images: 图1、图2为角色参考图；图3为场景参考图；图4为上一分镜图，只参考构图与色调。
+Reference_Images: 图1、图2为角色资产图；表情、姿态与动作按当前分镜呈现；图3为场景参考图。
 Scene: [image_prompt.scene，其中 @[登记名] 已换成对应的图N]
 Composition:
   shot_type: [image_prompt.composition.shot_type]
@@ -118,12 +117,7 @@ Avoid: 水印、多余文字、Logo
 
 > 画面比例通过 API 参数设置，不写入 prompt。
 
-没有上一分镜图（首镜）或 `segment_break=true` 时，`Reference_Images` 行省略最后一句，只保留角色 /
-场景 / 道具参考图。例如：
-
-```
-Reference_Images: 图1、图2为角色参考图；图3为场景参考图。
-```
+宫格图请求只包含布局、绘图规则、本镜正文、逐格锚点与画风。视频协议、参考图预算和评测工具操作不进入图片提示词。
 
 ## 生成前检查
 

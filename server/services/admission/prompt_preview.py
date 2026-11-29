@@ -276,7 +276,7 @@ async def preview_item_prompts(
     candidate_spec = candidate.spec if candidate is not None else None
 
     def _assemble() -> StoryboardImageInput | InputRefused:
-        # 与执行期读同一份生成输入（含上一分镜图的可用性判定），「图N」编号才能逐字一致；
+        # 与执行期读同一份生成输入，「图N」编号才能逐字一致；
         # 剧本未登记或内容已变更时以 ValueError 拒绝，按提示词不可渲染处理，产物清单本身的
         # 故障（ArtifactManifestError）沿用 fail loud。
         script_input = resolve_usable_episode_script_input(

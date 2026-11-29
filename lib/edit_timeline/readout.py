@@ -21,7 +21,10 @@ from lib.edit_timeline.model import (
     EditTimelineDocument,
     TimelineRevision,
     microseconds_to_seconds,
+    source_audio_fades_us,
 )
+from lib.edit_timeline.reframe import effective_reframe
+from lib.edit_timeline.source_audio import source_audio_window
 from lib.edit_timeline.sources import EpisodeSources, UnitMedia
 from lib.speech.speech_composition import SpeechMode
 from lib.subtitle_style.font import missing_glyphs
@@ -114,6 +117,24 @@ class NarrationView(_View):
     end: float | None
 
 
+class SourceAudioView(_View):
+    start: float
+    end: float
+    source_in: float
+    source_out: float
+    fade_in: float
+    fade_out: float
+
+
+class ReframeView(_View):
+    source_in: float
+    source_out: float
+    zoom: float
+    x: float
+    y: float
+    basis_version: int
+
+
 class ClipView(_View):
     """剪辑片段的读取形态。
 
@@ -129,7 +150,11 @@ class ClipView(_View):
     video_version: int | None
     source_duration: float | None
     trim: TrimView | None
+    reframe: ReframeView | None = None
     source_volume: float
+    source_fade_in: float = 0
+    source_fade_out: float = 0
+    source_audio: SourceAudioView | None = None
     hold: float
     carries_narration: bool
     narration: NarrationView | None
@@ -209,6 +234,33 @@ def _clip_view(clip: EditClip, sources: EpisodeSources, start_us: int) -> tuple[
                 end=microseconds_to_seconds(end_us) if end_us is not None else None,
             )
     trim = clip.trim
+    fade_in, fade_out = source_audio_fades_us(clip, max(0, duration_us - clip.hold_us))
+    audio = None
+    if (
+        media is not None
+        and media.video_duration_us is not None
+        and (clip.source_audio_lead_us or clip.source_audio_tail_us)
+    ):
+        source_in, source_out = effective_source_range_us(clip, media.video_version, media.video_duration_us)
+        window = source_audio_window(
+            picture_start_us=start_us,
+            source_in_us=source_in,
+            source_duration_us=source_out - source_in,
+            media_duration_us=media.video_duration_us,
+            lead_us=clip.source_audio_lead_us,
+            tail_us=clip.source_audio_tail_us,
+            fade_in_us=clip.source_fade_in_us,
+            fade_out_us=clip.source_fade_out_us,
+        )
+        fade_in, fade_out = window.fade_in_us, window.fade_out_us
+        audio = SourceAudioView(
+            start=microseconds_to_seconds(window.start_us),
+            end=microseconds_to_seconds(window.end_us),
+            source_in=microseconds_to_seconds(window.source_in_us),
+            source_out=microseconds_to_seconds(window.source_in_us + window.duration_us),
+            fade_in=microseconds_to_seconds(window.fade_in_us),
+            fade_out=microseconds_to_seconds(window.fade_out_us),
+        )
     view = ClipView(
         id=clip.id,
         unit_id=clip.unit_id,
@@ -230,7 +282,22 @@ def _clip_view(clip: EditClip, sources: EpisodeSources, start_us: int) -> tuple[
             if trim is not None
             else None
         ),
+        reframe=(
+            ReframeView(
+                source_in=r.in_us / 1_000_000,
+                source_out=r.out_us / 1_000_000,
+                zoom=r.zoom,
+                x=r.x,
+                y=r.y,
+                basis_version=r.basis_version,
+            )
+            if (r := effective_reframe(clip, media.video_version if media else None)) is not None
+            else None
+        ),
         source_volume=clip.source_volume,
+        source_audio=audio,
+        source_fade_in=microseconds_to_seconds(fade_in),
+        source_fade_out=microseconds_to_seconds(fade_out),
         hold=microseconds_to_seconds(clip.hold_us),
         carries_narration=clip.carries_narration,
         narration=narration,
@@ -413,6 +480,25 @@ def project_readout(
         clips.append(view)
         placed.append(_Placed(clip, cursor_us, duration_us))
         cursor_us += duration_us
+    timeline_end = microseconds_to_seconds(cursor_us)
+    for index, view in enumerate(clips):
+        audio = view.source_audio
+        if audio is None or audio.end <= timeline_end:
+            continue
+        duration = max(0.0, timeline_end - audio.start)
+        total_fade = audio.fade_in + audio.fade_out
+        scale = duration / total_fade if total_fade > duration else 1.0
+        clipped = audio.model_copy(
+            update={
+                "end": timeline_end,
+                "source_out": round(audio.source_in + duration, 3),
+                "fade_in": round(audio.fade_in * scale, 3),
+                "fade_out": round(audio.fade_out * scale, 3),
+            }
+        )
+        clips[index] = view.model_copy(
+            update={"source_audio": clipped, "source_fade_in": clipped.fade_in, "source_fade_out": clipped.fade_out}
+        )
     placements = {placed.clip_id: placed for placed in place_bgm(revision.content.bgm, cursor_us)}
     bgm = tuple(
         BgmView(

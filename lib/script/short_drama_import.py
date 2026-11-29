@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from lib.project.asset_types import asset_name_comparison_key, resolve_asset_key
@@ -65,6 +65,7 @@ class ParsedEpisode:
     structure: str = ""
     mid_hook: str = ""
     cliffhanger: str = ""
+    opening_schedule: dict[int, tuple[float, float]] = field(default_factory=dict)
     blocks: list[_Block] = field(default_factory=list)
 
 
@@ -72,10 +73,10 @@ _HEADER_PATTERNS: dict[str, re.Pattern[str]] = {
     "stage": re.compile(r"^【所属阶段】[：:]\s*(.+)$"),
     "opening_hook": re.compile(r"^【黄金前3秒钩子】[：:]\s*(.+)$"),
     "emotion_flow": re.compile(r"^【情绪流变】[：:]\s*(.+)$"),
-    "total_duration": re.compile(r"^【本集时长】[：:]\s*(\d+)\s*秒"),
+    "total_duration": re.compile(r"^【本集时长】[：:]\s*(?:目标\s*)?(\d+)\s*秒"),
     "structure": re.compile(r"^【本集结构】[：:]\s*(.+)$"),
-    "mid_hook": re.compile(r"^【本集中段小钩】[：:]\s*(.+)$"),
-    "cliffhanger": re.compile(r"^【本集断章卡点】[：:]\s*(.+)$"),
+    "mid_hook": re.compile(r"^【本集中段小钩(?:】[：:]|[：:])\s*(.+?)(?:】)?$"),
+    "cliffhanger": re.compile(r"^【本集断章卡点(?:】[：:]|[：:])\s*(.+?)(?:】)?$"),
 }
 # 同时接受短剧工厂原生标题和 Web 导入弹窗的兼容格式。
 _EPISODE_RE = re.compile(r"^(?:#\s*)?第\s*[【\[]?\s*(\d+)\s*[】\]]?\s*集(?:\s*[：:]?\s*(.*))?$")
@@ -147,6 +148,24 @@ def _parse_prop_entry(line: str) -> tuple[str, str]:
     return name.strip(), appearance.strip() if separator else ""
 
 
+def _split_marker_entries(line: str) -> list[str]:
+    """按括号外的分号拆分资产声明，保留描述内部的普通分号。"""
+    entries: list[str] = []
+    start = 0
+    depth = 0
+    for index, ch in enumerate(line):
+        if ch in "（(":
+            depth += 1
+        elif ch in "）)":
+            depth = max(depth - 1, 0)
+        # 分号后必须是下一项的「名字｜描述」或「名字（状态）」结构。
+        elif ch in "；;" and depth == 0 and re.match(r"\s*[^｜|；;（）()\n]+[｜|（(]", line[index + 1 :]):
+            entries.append(line[start:index].strip())
+            start = index + 1
+    entries.append(line[start:].strip())
+    return [entry for entry in entries if entry]
+
+
 def _split_character_entries(line: str) -> list[tuple[str, str]]:
     """``林辰（隐忍龙王｜鹅蛋脸、杏眼、青衣）、陈峰（嚣张富二代）`` →
     ``[("林辰", "鹅蛋脸、杏眼、青衣"), ("陈峰", "")]``；``陈峰｜宽脸、浓眉`` 同样给
@@ -155,9 +174,12 @@ def _split_character_entries(line: str) -> list[tuple[str, str]]:
     括号内用 ``｜``（半角 ``|`` 亦可）分隔「状态标签」与可选的「外观描述」；
     无 ``｜`` 时整段视作状态标签，外观留空。名字恒在括号之前。
 
-    按括号深度切分，避免把括号内的顿号（外观描写里常见）误判为角色分隔符；括号外的
+    分号可分隔多项完整声明；按括号深度切分，避免把括号内的顿号（外观描写里常见）误判为角色分隔符；括号外的
     ``｜`` 之后整段是这条的外观，同样不再按顿号切。
     """
+    separated = _split_marker_entries(line)
+    if len(separated) > 1:
+        return [entry for part in separated for entry in _split_character_entries(part)]
     entries: list[tuple[str, str]] = []
     depth = 0
     current = ""
@@ -166,7 +188,7 @@ def _split_character_entries(line: str) -> list[tuple[str, str]]:
             depth += 1
             current += ch
         elif ch in "）)":
-            depth -= 1
+            depth = max(depth - 1, 0)
             current += ch
         elif ch in "、,，" and depth == 0:
             if current.strip():
@@ -209,21 +231,73 @@ def _join_two_line_dialogue(markdown: str) -> list[str]:
     return merged
 
 
+def _parse_opening_schedule(text: str) -> dict[int, tuple[float, float]]:
+    """开场时间由作者显式声明，B 编号对应正文开头连续的动作或对白。"""
+    schedule: dict[int, tuple[float, float]] = {}
+    previous_start = 0.0
+    declarations = list(re.finditer(r"(?<![A-Za-z0-9_])B\d+\s*=", text, re.IGNORECASE))
+    if not declarations or text[: declarations[0].start()].strip():
+        raise ValueError("开场节拍格式应为 B1=0-0.2秒；B2=0-2.2秒；B3=2.2-2.5秒")
+    for position, declaration in enumerate(declarations):
+        stop = declarations[position + 1].start() if position + 1 < len(declarations) else len(text)
+        # Annotation punctuation is content; only the next beat declaration starts another entry.
+        token = text[declaration.start() : stop].strip().rstrip("；;。").rstrip()
+        match = re.fullmatch(
+            r"\s*B(\d+)\s*=\s*(\d+(?:\.\d+)?)\s*[-—]\s*(\d+(?:\.\d+)?)\s*(?:秒|s)?\s*(?:[：:].*)?", token, re.IGNORECASE
+        )
+        if match is None:
+            raise ValueError("开场节拍格式应为 B1=0-0.2秒；B2=0-2.2秒；B3=2.2-2.5秒")
+        index, start, end = int(match[1]), float(match[2]), float(match[3])
+        if index != len(schedule) + 1 or not 0 <= start <= end <= 3 or start < previous_start:
+            raise ValueError("开场节拍须从 B1 连续编号、按开始时间排序，并完整安排在0—3秒内")
+        if index == 1 and start != 0:
+            raise ValueError("开场首个节拍须从0秒开始")
+        schedule[index] = (start, end)
+        previous_start = start
+    return schedule
+
+
 def parse_short_drama_episode(markdown: str) -> ParsedEpisode:
     """把一份单集 Markdown 解析为 :class:`ParsedEpisode`。"""
     parsed = ParsedEpisode(episode_number=0, title="")
     current = _Block()
     parsed.blocks.append(current)
+    declaration_kind: str | None = None
 
     for raw in _join_two_line_dialogue(markdown):
         line = raw.strip()
         if not line:
             continue
 
+        continuation = line.lstrip("- ").strip()
+        if declaration_kind == "prop" and re.match(r"^[^△\[【：:｜|]+[｜|].+$", continuation):
+            for entry in _split_marker_entries(continuation):
+                name, appearance = _parse_prop_entry(entry)
+                if name:
+                    current.props.append(name)
+                    if appearance:
+                        current.prop_appearances.setdefault(name, appearance)
+            continue
+        if declaration_kind == "character" and re.match(r"^[^△\[【：:（(]+[（(][^）)]*[）)]$", continuation):
+            for name, appearance in _split_character_entries(continuation):
+                if name:
+                    current.characters.append(name)
+                    if appearance:
+                        current.character_appearances.setdefault(name, appearance)
+            continue
+        declaration_kind = None
+
         episode_match = _EPISODE_RE.match(line)
         if episode_match:
             parsed.episode_number = int(episode_match.group(1))
-            parsed.title = episode_match.group(2).strip().strip("【】").strip()
+            raw_title = episode_match.group(2).strip()
+            bracketed_title = re.match(r"【([^】]+)】", raw_title)
+            parsed.title = bracketed_title.group(1).strip() if bracketed_title else raw_title.strip("【】").strip()
+            continue
+
+        opening_schedule = re.match(r"^【开场节拍】[：:]\s*(.+)$", line)
+        if opening_schedule:
+            parsed.opening_schedule = _parse_opening_schedule(opening_schedule.group(1))
             continue
 
         header_key: str | None = None
@@ -262,6 +336,7 @@ def parse_short_drama_episode(markdown: str) -> ParsedEpisode:
 
         person_match = _PERSON_RE.match(line)
         if person_match:
+            declaration_kind = "character"
             for name, appearance in _split_character_entries(person_match.group(1)):
                 if not name:
                     continue
@@ -272,11 +347,13 @@ def parse_short_drama_episode(markdown: str) -> ParsedEpisode:
 
         prop_match = _PROP_RE.match(line)
         if prop_match:
-            name, appearance = _parse_prop_entry(prop_match.group(1))
-            if name:
-                current.props.append(name)
-                if appearance:
-                    current.prop_appearances.setdefault(name, appearance)
+            declaration_kind = "prop"
+            for entry in _split_marker_entries(prop_match.group(1)):
+                name, appearance = _parse_prop_entry(entry)
+                if name:
+                    current.props.append(name)
+                    if appearance:
+                        current.prop_appearances.setdefault(name, appearance)
             continue
 
         if line.startswith(_ACTION_PREFIX):
@@ -294,6 +371,8 @@ def parse_short_drama_episode(markdown: str) -> ParsedEpisode:
             # 非结构化的其它行（动作续写/环境描写）并入当前块的动作
             current.beats.append(_Beat(kind="action", text=line, raw=raw))
 
+    if len(parsed.opening_schedule) > sum(len(block.beats) for block in parsed.blocks):
+        raise ValueError("开场节拍引用了正文中不存在的 beat")
     return parsed
 
 
@@ -334,29 +413,8 @@ def fragment_scene_names(
     *,
     parsed: ParsedEpisode | None = None,
 ) -> list[str]:
-    """本集出现、但未用 ``[场景]`` 声明的地点（碎片空间）。
-
-    工厂源稿的 ``[场景]`` 行只声明「完整场景」且受 ≤2 的机检约束；回忆 / 钩子里的地点
-    （冷宫这类）不该占名额，却仍然要上画面。判定不靠白名单：凡已登记的场景，其地点名
-    出现在本集**叙事部分**（钩子、情绪流变、动作与台词）、又没有写进 ``[场景]``，就按碎片
-    空间处理——换一部剧、换一个地点同样成立。
-
-    只扫叙事部分、不扫 ``[人物]`` / ``[道具]`` 声明行，避免「沈府老嬷嬷」这类描述里的
-    「沈府」把同名场景误判成碎片；并先抹掉已声明场景的整名，避免更大的地点名靠子串命中。
-    """
-    episode = parsed if parsed is not None else parse_short_drama_episode(markdown)
-    declared = {name for block in episode.blocks for name in block.locations}
-    narrative = "\n".join(line for line in markdown.splitlines() if not line.strip().startswith(("[人物]", "[道具]")))
-    for name in sorted(declared, key=len, reverse=True):
-        narrative = narrative.replace(name, " ")
-    found: list[str] = []
-    for name in registered_scenes:
-        if not name.strip() or name in declared:
-            continue
-        place = scene_place_name(name)
-        if place and place in narrative:
-            found.append(name)
-    return sorted(found)
+    """兼容历史调用；未显式声明的场景不补入资产或分镜。"""
+    return []
 
 
 def build_episode_brief(
@@ -429,17 +487,29 @@ def beat_seconds(beat: _Beat) -> float:
     return ACTION_BEAT_SECONDS
 
 
-def _utterance_starts(beats: list[_Beat], duration: int) -> dict[int, float]:
-    """先保留口播估算时长，再把余量分配给动作拍，不等比压缩可容纳的口播。
+def _utterance_starts(
+    beats: list[_Beat], duration: float, opening_schedule: Mapping[int, tuple[float, float]] | None = None
+) -> dict[int, float]:
+    """显式开场时间表优先；伴随动作与对白共享时间，不推迟后续口播。
 
-    不可容纳的历史输入仍按比例分配并交由非阻断配时评测报告；不改已有 at。
+    动作与口播不按全文事件数串行累加；已有起点不由此函数改写。
     """
-
     if not beats or duration <= 0:
         return {}
+    if opening_schedule:
+        opening_count = len(opening_schedule)
+        opening_end = max(end for _start, end in opening_schedule.values())
+        planned_starts = {
+            beat_id - 1: start
+            for beat_id, (start, _end) in opening_schedule.items()
+            if beats[beat_id - 1].kind == "dialogue"
+        }
+        tail_starts = _utterance_starts(beats[opening_count:], duration - opening_end)
+        planned_starts.update(
+            (index + opening_count, round(opening_end + start, 3)) for index, start in tail_starts.items()
+        )
+        return planned_starts
     spoken_seconds = math.fsum(beat_seconds(beat) for beat in beats if beat.kind == "dialogue")
-    action_count = sum(beat.kind != "dialogue" for beat in beats)
-    speech_scale = min(1.0, duration / spoken_seconds) if spoken_seconds > 0 else 1.0
     dialogue_positions = [index for index, beat in enumerate(beats) if beat.kind == "dialogue"]
     if not dialogue_positions:
         return {}
@@ -447,22 +517,20 @@ def _utterance_starts(beats: list[_Beat], duration: int) -> dict[int, float]:
     edge_count = first_dialogue + len(beats) - last_dialogue - 1
     available_action = max(0.0, duration - spoken_seconds)
     edge_seconds = min(ACTION_BEAT_SECONDS, available_action / edge_count) if edge_count else 0.0
-    interior_count = action_count - edge_count
-    interior_seconds = (
-        max(0.0, available_action - edge_seconds * edge_count) / interior_count if interior_count else 0.0
-    )
     starts: dict[int, float] = {}
     cursor = 0.0
     for index, beat in enumerate(beats):
         if beat.kind == "dialogue":
-            starts[index] = round(min(cursor, max(duration - 0.001, 0.0)), 3)
-            cursor += beat_seconds(beat) * speech_scale
-        else:
-            cursor += edge_seconds if index < first_dialogue or index > last_dialogue else interior_seconds
+            starts[index] = round(cursor, 3)
+            cursor += beat_seconds(beat)
+        elif index < first_dialogue or index > last_dialogue:
+            cursor += edge_seconds
     return starts
 
 
-def _build_utterances(beats: list[_Beat], duration: int) -> list[dict[str, Any]]:
+def _build_utterances(
+    beats: list[_Beat], duration: int, opening_schedule: Mapping[int, tuple[float, float]] | None = None
+) -> list[dict[str, Any]]:
     """把台词节拍转成 ``{kind, speaker, text, at}``。
 
     判别标准是「有没有具体说话角色」，不是「有没有画外标记」：
@@ -476,7 +544,7 @@ def _build_utterances(beats: list[_Beat], duration: int) -> list[dict[str, Any]]
     画外音都写，H3 等 ``anchor="shot"`` 的方言据此把发声内联回对应镜头。
     """
 
-    starts = _utterance_starts(beats, duration)
+    starts = _utterance_starts(beats, duration, opening_schedule)
     utterances: list[dict[str, Any]] = []
     for index, beat in enumerate(beats):
         if beat.kind != "dialogue":
@@ -606,6 +674,7 @@ def _build_scene(
     scene_assets: SceneAssets | None = None,
     *,
     pending_authoring: bool = False,
+    opening_schedule: Mapping[int, tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """一幕的剧本载荷。给了 ``scene_assets`` 就用按幕解析结果，否则回落到块声明。
 
@@ -633,7 +702,7 @@ def _build_scene(
         "scenes": locations,
         "props": prop_names,
         "image_prompt": image_prompt,
-        "utterances": _build_utterances(sub_beats, duration),
+        "utterances": _build_utterances(sub_beats, duration, opening_schedule),
         "source_text": source_text,
         "scene_description": scene_description,
         "generated_assets": {},
@@ -719,9 +788,13 @@ def resolve_scene_assets(
     if len(groups) != len(image_prompts) or not groups:
         raise ValueError("scene groups and image prompts must be non-empty and aligned")
     flat = [(block, beat) for block in parsed.blocks for beat in block.beats]
-    registered_chars = _registered_set(registered, "character")
-    registered_scenes = _registered_set(registered, "scene")
-    registered_props = _registered_set(registered, "prop")
+    registered_chars = _registered_set(registered, "character") & {
+        name for block in parsed.blocks for name in block.characters
+    }
+    registered_scenes = _registered_set(registered, "scene") & {
+        name for block in parsed.blocks for name in block.locations
+    }
+    registered_props = _registered_set(registered, "prop") & {name for block in parsed.blocks for name in block.props}
     scene_candidates = {name for block in parsed.blocks for name in block.locations if name}
     resolved: list[SceneAssets] = []
     for index, (group, image_prompt) in enumerate(zip(groups, image_prompts, strict=True)):
@@ -801,6 +874,9 @@ def _episode_document(parsed: ParsedEpisode, episode: int, scenes: list[dict[str
         "short_drama_meta": {
             "stage": parsed.stage,
             "opening_hook": parsed.opening_hook,
+            "opening_schedule": {
+                str(index): {"start": slot[0], "end": slot[1]} for index, slot in parsed.opening_schedule.items()
+            },
             "emotion_flow": parsed.emotion_flow,
             "structure": parsed.structure,
             "mid_hook": parsed.mid_hook,
@@ -870,6 +946,25 @@ def convert_planned_scenes(
     return _episode_document(parsed, episode, scenes)
 
 
+def _recorded_voice_owners(parsed: ParsedEpisode) -> dict[int, str]:
+    """仅凭紧接录音的明确自我辨认台词归属音色，不按声源标签创建新角色。"""
+    owners: dict[int, str] = {}
+    for block in parsed.blocks:
+        previous: _Beat | None = None
+        for beat in block.beats:
+            if beat.kind != "dialogue":
+                continue
+            if (
+                previous is not None
+                and previous.speaker == "录音"
+                and beat.speaker in block.characters
+                and re.search(r"[这那](?:就是|是)我的声音", beat.text)
+            ):
+                owners[id(previous)] = str(beat.speaker)
+            previous = beat
+    return owners
+
+
 def build_mechanical_scenes(
     parsed: ParsedEpisode,
     episode: int,
@@ -885,6 +980,7 @@ def build_mechanical_scenes(
     ``方案设计/10. 机械分镜与分镜提示词分步方案.md``）。
     """
 
+    recorded_owners = _recorded_voice_owners(parsed)
     flat = [(block, beat) for block in parsed.blocks for beat in block.beats]
     if not groups or len(groups) != len(durations) or len(groups) != len(scene_assets):
         raise ValueError("scene groups, durations and assets must be non-empty and aligned")
@@ -900,7 +996,10 @@ def build_mechanical_scenes(
             raise ValueError("scene groups must cover beats in source order without gaps")
         used.extend(ids)
         entries = [flat[value - 1] for value in ids]
-        beats = [beat for _block, beat in entries]
+        beats = [
+            replace(beat, speaker=recorded_owners[id(beat)]) if id(beat) in recorded_owners else beat
+            for _block, beat in entries
+        ]
         scenes.append(
             _build_scene(
                 episode,
@@ -911,6 +1010,7 @@ def build_mechanical_scenes(
                 None,
                 scene_assets=scene_assets[index],
                 pending_authoring=True,
+                opening_schedule=parsed.opening_schedule if index == 0 else None,
             )
         )
     if used != list(range(1, len(flat) + 1)):
@@ -944,50 +1044,6 @@ def scene_beat_groups(parsed: ParsedEpisode, script_scenes: list[Mapping[str, An
     return groups
 
 
-#: 动作 beat 里“手持 / 交接”物件的窄口径：只抓托盘、碗盏、信匣这类可携带短名，
-#: 不把陈设、地点、身体部位当道具。命中后还要过已登记过滤，登记过的不再报。
-_HANDLED_PROP = re.compile(
-    r"(?:托|端|接|递|放|拿|捧|提|拎|抱|握|抓|举)(?:着|过|起|住|了|来|的)*"
-    r"([\u4e00-\u9fff]{2,6}?(?:盘|碗|盏|盒|匣|瓶|壶|杯|信|纸|绳|印|旨|绫|刀|剑|锁|钥|灯|镜|袋|包|箱|卷|册|笔|砚|簪|钗|镯|佩|符|牌|令|旗|扇|帕|巾|衣|袍|冠|鞋|靴|药|丹|香|烛|茶|酒))"
-)
-
-
-def _handled_narrative_props(parsed: ParsedEpisode) -> set[str]:
-    """动作 beat 里被“托 / 端 / 接 / 递 / 放 / 拿 …”的未登记物件。
-
-    源稿的 ``[道具]`` 行只声明作者记得住的资产；动作 beat 里临时出现的托盘、药碗、
-    信匣不会进资产表。它们没有 prop_id、没有参考图，分镜正文写裸名又能绕过 token 闸，
-    于是每个镜头各画一个。这里只抓“明确被手持/交接”的短物件名，作为分镜前置的候选：
-    已登记的自然被过滤，未登记的进 ``assets_missing_description``，在 AI 分镜前阻断。
-    """
-
-    found: set[str] = set()
-    for block in parsed.blocks:
-        for beat in block.beats:
-            if beat.kind != "action":
-                continue
-            for match in _HANDLED_PROP.finditer(beat.text):
-                name = match.group(1).lstrip("着过起住了来的")
-                if len(name) >= 2:
-                    found.add(name)
-    return found
-
-
-def unregistered_handled_props(
-    project: Mapping[str, Any], markdown: str, *, parsed: ParsedEpisode | None = None
-) -> list[str]:
-    """动作 beat 里被手持/交接、但项目资产表还没有的道具名。
-
-    AI 分镜会先把它们自动登记进 ``project.props``，再进入资产完整性检查；本函数同时给
-    ``assets_missing_description`` 复用，避免检测与登记两份口径。
-    """
-
-    episode = parsed if parsed is not None else parse_short_drama_episode(markdown)
-    bucket = project.get("props") or {}
-    existing = bucket if isinstance(bucket, Mapping) else {}
-    return sorted(name for name in _handled_narrative_props(episode) if not resolve_asset_key(existing, name))
-
-
 def assets_missing_description(project: Mapping[str, Any], markdown: str) -> list[dict[str, str]]:
     """分镜前置检查：本集源稿引用的资产里，缺外观描述的清单。
 
@@ -1000,11 +1056,6 @@ def assets_missing_description(project: Mapping[str, Any], markdown: str) -> lis
         "scene": sorted({location for block in parsed.blocks for location in block.locations if location}),
         "prop": sorted({name for block in parsed.blocks for name in block.props}),
     }
-    # 源稿没有 [道具] 声明、但在动作里被拿/托/接的物件也要过资产准入；否则分镜模型
-    # 只能把它写成裸名，出图时没有 prop_id 与参考图，跨镜必然一镜一个样。
-    for name in unregistered_handled_props(project, markdown, parsed=parsed):
-        if name not in mentioned["prop"]:
-            mentioned["prop"].append(name)
     missing: list[dict[str, str]] = []
     for asset_type, bucket_name in (("character", "characters"), ("scene", "scenes"), ("prop", "props")):
         bucket = project.get(bucket_name) or {}

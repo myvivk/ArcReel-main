@@ -93,6 +93,31 @@ export function ClipInspector({ projectName, clip, trimIgnored, thumbnail }: Cli
                   <dd className="text-subtle-foreground">{t("edit_view_hold_value", { duration: formatSeconds(clip.hold) })}</dd>
                 </>
               )}
+              {clip.reframe && (
+                <>
+                  <dt className="text-muted-foreground">{t("edit_view_field_reframe")}</dt>
+                  <dd className="text-subtle-foreground">{t("edit_view_reframe_value", {
+                    start: formatSeconds(clip.reframe.source_in), end: formatSeconds(clip.reframe.source_out), zoom: clip.reframe.zoom,
+                  })}</dd>
+                </>
+              )}
+              {clip.source_audio && (
+                <>
+                  <dt className="text-muted-foreground">{t("edit_view_field_source_audio")}</dt>
+                  <dd className="text-subtle-foreground">{t("edit_view_source_audio_window", {
+                    start: formatSeconds(clip.source_audio.start), end: formatSeconds(clip.source_audio.end),
+                    sourceIn: formatSeconds(clip.source_audio.source_in), sourceOut: formatSeconds(clip.source_audio.source_out),
+                  })}</dd>
+                </>
+              )}
+              {Boolean(clip.source_fade_in || clip.source_fade_out) && (
+                <>
+                  <dt className="text-muted-foreground">{t("edit_view_field_source_fades")}</dt>
+                  <dd className="text-subtle-foreground">{t("edit_view_source_fades", {
+                    fadeIn: formatSeconds(clip.source_fade_in ?? 0), fadeOut: formatSeconds(clip.source_fade_out ?? 0),
+                  })}</dd>
+                </>
+              )}
               <dt className="text-muted-foreground">{t("edit_view_field_transition")}</dt>
               <dd className="text-subtle-foreground">
                 {transition

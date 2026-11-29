@@ -25,6 +25,7 @@ class Task(UserOwnedMixin, Base):
     script_file: Mapped[str | None] = mapped_column(String)
     payload_json: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String, nullable=False)
+    progress_json: Mapped[str | None] = mapped_column(Text)
     result_json: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
     source: Mapped[str] = mapped_column(String, nullable=False, server_default="webui")

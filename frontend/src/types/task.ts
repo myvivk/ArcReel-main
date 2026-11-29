@@ -17,6 +17,23 @@ export type TaskStatus =
 /** `render` 是本地渲染车道（成片等），不产生用量记录。 */
 export type TaskMediaType = "image" | "video" | "audio" | "render";
 
+export type RenderStage = "prepare" | "seams" | "analyze" | "edit" | "prepare_render" | "inspect" | "compose" | "video" | "audio" | "mux" | "verify" | "publish";
+
+export interface TaskExecutionProgress {
+  stage: RenderStage;
+  workflow?: "render" | "auto_edit";
+  completed: number | null;
+  total: number | null;
+  unit_id: string | null;
+  active_units?: string[];
+  segment: number | null;
+  segments: number | null;
+  processed_seconds: number | null;
+  duration_seconds: number | null;
+  stage_started_at: string;
+  reported_at: string;
+}
+
 export interface TaskItem {
   task_id: string;
   project_name: string;
@@ -36,6 +53,7 @@ export interface TaskItem {
   payload: Record<string, unknown>;
   status: TaskStatus;
   result: Record<string, unknown> | null;
+  progress?: TaskExecutionProgress | null;
   error_message: string | null;
   /** Present when error_message was stored as a machine-encoded task failure. */
   error_code?: string;

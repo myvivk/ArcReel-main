@@ -10,9 +10,10 @@ import functools
 import json
 import logging
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Optional, cast
 
 from pydantic import BaseModel, ValidationError
@@ -37,8 +38,9 @@ from lib.config.resolver import ConfigResolver
 from lib.i18n import _ as translate
 from lib.infra.async_thread import run_sync_transaction
 from lib.infra.text_utils import strip_json_code_fences
+from lib.project.episode_asset_references import episode_referenced_assets
 from lib.project.project_manager import ProjectManager
-from lib.project.story_plan_docs import factory_authoring_context
+from lib.project.story_plan_docs import episode_plan_asset_names, factory_authoring_context
 from lib.prompts.model_specs import parse_backend_ref, resolve_video_prompt_spec
 from lib.prompts.prompt_authoring_skill import (
     PromptAuthoringSkillError,
@@ -49,6 +51,8 @@ from lib.prompts.prompt_builders_script import (
     render_drama_content_for_prompt_authoring,
     render_video_model_brief,
 )
+from lib.references.reference_catalog import build_reference_catalog
+from lib.script.authoring_asset_references import supplement_authoring_references
 from lib.script.grid.keyframe_parser import shot_scene_text
 from lib.script.neighboring_scenes import neighboring_scene_context, previous_video_evidence
 from lib.script.prompt_authoring_scope import (
@@ -58,6 +62,7 @@ from lib.script.prompt_authoring_scope import (
     select_prompt_authoring,
     visual_layer_complete,
 )
+from lib.script.prop_references import canonical_prop_names, mentioned_props
 from lib.script.script_models import (
     PENDING_AUTHORING_FIELD,
     DramaImageVisualScript,
@@ -68,6 +73,7 @@ from lib.script.short_drama_import import (
     assets_missing_description,
     fill_utterance_metadata,
     fragment_scene_names,
+    parse_short_drama_episode,
     scene_place_name,
 )
 from lib.script.short_drama_source import load_short_drama_source, short_drama_source_relative_path
@@ -76,10 +82,10 @@ from lib.script.shot_prompt_standard import (
     handoff_problem,
     immobile_anchor_displacement_problem,
     lint_shot_prompt,
+    reference_tokens,
     seam_prop_problem,
     storyboard_motion_prompt_problem,
 )
-from lib.script.storyboard_semantic_review import review_storyboard_semantics
 from lib.speech.speech_composition import require_script_unit_admitted, speech_policy_for_project
 
 logger = logging.getLogger(__name__)
@@ -90,16 +96,12 @@ _NO_ENTRY_TO_AUTHOR_NOTE = (
     "本次没有要编写的条目：运行时不会调用文本模型；要覆盖已有视觉层，请用 entry_ids 点名条目并传 rewrite=true。"
 )
 
-#: 编写产物最多调用几次文本模型：首轮 + 1 次带拒绝原因的自动返修。仍不合格就把逐条缺陷
-#: 交还 Agent / 用户决定是否继续返修，不再长时间自转，也不落盘半成品。
-_PROMPT_AUTHORING_ATTEMPTS = 2
-
 
 def _entry_asset_names(item: Mapping[str, Any]) -> set[str]:
     """分镜条目结构化字段里的出场资产名字（格式闸 token 硬闸的出场判定）。
 
     清单决定参考图列表（mention 只指认、不派生参考图），token 落在清单内才能被渲染成「图N」；
-    清单归 AI 分镜管，编写路径只消费不修改。
+    提示词编写只在本集显式道具范围内同步本次使用的道具，其他引用保持不变。
     """
     names: set[str] = set()
     for field in ("characters_in_scene", "scenes", "props"):
@@ -158,7 +160,7 @@ class PromptAuthoringTargetError(ValueError):
 
 
 class PromptAuthoringRejected(Exception):
-    """自动返修轮次耗尽：携带逐条未通过原因，交由 Agent / 用户决定是否继续返修。
+    """输出不可安全写入：携带结构或引用问题，不自动返修。
 
     这不是调用失败：模型调用本身成功，只是输出没过校验。表现为拒绝落盘，而不是抛出
     堆栈让上层结束会话。
@@ -442,6 +444,24 @@ class ScriptGenerator:
             ProjectManager.for_project_dir(self.project_path), self.project_path.name, episode
         )
 
+        reference_candidates = tuple(
+            episode_referenced_assets(
+                self.project_json,
+                targets.script,
+                source_markdown=source.markdown if source is not None else None,
+                story_plan_names=episode_plan_asset_names(self.project_path, episode=episode),
+            )
+        )
+        declared_props = (
+            {name for block in parse_short_drama_episode(source.markdown).blocks for name in block.props}
+            if source is not None
+            else set()
+        )
+        project_props = self._project_bucket("props")
+        prop_names = canonical_prop_names(
+            [name for name in declared_props if name in project_props], declared=declared_props
+        )
+        targets = self._prepare_authoring_references(episode, targets, source.markdown if source else None)
         base_prompt = await self._build_visual_prompt(episode, targets, instructions)
         evidence_text, evidence_images = await previous_video_evidence(
             self.project_path,
@@ -453,136 +473,38 @@ class ScriptGenerator:
         if evidence_text:
             base_prompt += "\n\n" + evidence_text
         registered = self._registered_asset_names()
-        rejection: str | None = None
-        visual_by_id: dict[str, dict] = {}
-
-        async def semantic_failures(visual_items: list[dict]) -> list[tuple[str, str]]:
-            originals = {str(item[targets.id_field]): item for item in targets.entries}
-            scene_items = [
-                item for item in visual_items if "image_prompt" in targets.fields_of(str(item[targets.id_field]))
-            ]
-            scenes = [
-                {
-                    "image_prompt": shot_scene_text(item),
-                    "duration_seconds": originals[str(item[targets.id_field])].get("duration_seconds"),
-                    "scene_description": originals[str(item[targets.id_field])].get("scene_description", ""),
-                }
-                for item in scene_items
-            ]
-            if not scenes:
-                return []
-            if self.generator is None:
-                raise ValueError("文本生成器未初始化，无法审查分镜连续性")
-            try:
-                issues = await review_storyboard_semantics(
-                    self.generator,
-                    project_name=self.project_path.name,
-                    scenes=scenes,
-                )
-            except ValueError as exc:
-                return [(str(item[targets.id_field]), f"语义连续性审查响应无效：{exc}") for item in scene_items]
-            failures: list[tuple[str, str]] = []
-            for index, issue in issues:
-                if index < 1 or index > len(scene_items):
-                    return [
-                        (str(item[targets.id_field]), f"语义连续性审查返回越界镜头索引：{index}")
-                        for item in scene_items
-                    ]
-                entry_id = str(scene_items[index - 1][targets.id_field])
-                failures.append((entry_id, f"分镜 {entry_id} 的语义连续性问题：{issue}"))
-            return failures
-
-        pending_entry: str | None = None
-        outstanding: list[tuple[str, str]] = []
-        for _attempt in range(_PROMPT_AUTHORING_ATTEMPTS):
-            if pending_entry is None:
-                prompt = (
-                    base_prompt
-                    if rejection is None
-                    else (f"{base_prompt}\n\n上一轮输出未通过校验：{rejection}。请修正后重新输出完整 {targets.kind}。")
-                )
-                result = await self._generate_text(
-                    TextGenerationRequest(
-                        prompt=prompt,
-                        images=evidence_images or None,
-                        response_schema=_visual_response_schema(targets),
-                        max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
-                    )
-                )
-                try:
-                    parsed = self._parse_visual_layer(result.text, targets)
-                    visual_by_id = self._index_visual_layer(parsed, targets)
-                except ValueError as exc:
-                    rejection = str(exc)
-                    continue
-                visual = [visual_by_id[entry_id] for entry_id in targets.ids]
-                failures = self._authored_visual_failures(
-                    visual,
-                    targets,
-                    registered,
-                    episode=episode,
-                )
-                if failures:
-                    outstanding = failures
-                    pending_entry, rejection = failures[0]
-                    continue
-                failures = await semantic_failures(visual)
-                if failures:
-                    outstanding = failures
-                    pending_entry, rejection = failures[0]
-                    continue
-                break
-
-            # 局部修复：只重发失败条目；成功条目原样保留在 visual_by_id。
-            prompt = self._build_visual_repair_prompt(
-                episode=episode,
-                targets=targets,
-                entry_id=pending_entry,
-                old_visual=visual_by_id[pending_entry],
-                rejection=rejection or "未通过校验",
-                instructions=instructions,
+        result = await self._generate_text(
+            TextGenerationRequest(
+                prompt=base_prompt,
+                images=evidence_images or None,
+                response_schema=_visual_response_schema(targets),
+                max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
             )
-            if evidence_text:
-                prompt += "\n\n" + evidence_text
-            result = await self._generate_text(
-                TextGenerationRequest(
-                    prompt=prompt,
-                    images=evidence_images or None,
-                    response_schema=_visual_response_schema(targets),
-                    max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
-                )
+        )
+        parsed = self._parse_visual_layer(result.text, targets)
+        visual_by_id = self._index_visual_layer(parsed, targets)
+        visual = [visual_by_id[entry_id] for entry_id in targets.ids]
+        # 生成后只校验可写入性，不调用模型审查或按质量评分返修。
+        failures = []
+        for item in visual:
+            entry_id = str(item[targets.id_field])
+            if "image_prompt" not in targets.fields_of(entry_id):
+                continue
+            text = shot_scene_text(item)
+            if not text.strip():
+                failures.append((entry_id, "image_prompt.scene 为空"))
+                continue
+            original = next(entry for entry in targets.entries if str(entry[targets.id_field]) == entry_id)
+            original.update(supplement_authoring_references(original, reference_candidates, prompt_text=text))
+            original["props"] = list(
+                dict.fromkeys([*original.get("props", []), *mentioned_props(text, prop_names, declared=declared_props)])
             )
-            try:
-                parsed = self._parse_visual_layer(result.text, targets)
-            except ValueError as exc:
-                rejection = f"分镜 {pending_entry} 局部修复结构不合格：{exc}"
-                continue
-            if len(parsed) != 1 or str(parsed[0].get(targets.id_field, "")) != pending_entry:
-                rejection = f"分镜 {pending_entry} 局部修复只允许返回该条目一项"
-                continue
-            replacement = parsed[0]
-            failures = self._authored_visual_failures([replacement], targets, registered, episode=episode)
-            if failures:
-                outstanding = failures
-                rejection = f"分镜 {pending_entry} 局部修复不合格：{failures[0][1]}"
-                continue
-            visual_by_id[pending_entry] = replacement
-            visual = [visual_by_id[entry_id] for entry_id in targets.ids]
-            failures = self._authored_visual_failures(visual, targets, registered, episode=episode)
-            if failures:
-                outstanding = failures
-                pending_entry, rejection = failures[0]
-                continue
-            failures = await semantic_failures(visual)
-            if failures:
-                outstanding = failures
-                pending_entry, rejection = failures[0]
-                continue
-            break
-        else:
-            # 自动返修到此为止：把逐条缺陷交还 Agent / 用户，由用户决定是否继续返修。
-            # 这里不落盘半成品，也不抛普通异常把会话直接结束。
-            raise PromptAuthoringRejected(outstanding or [(pending_entry or "", rejection or "未通过校验")])
+            allowed = _entry_asset_names(original) & registered
+            unknown = set(reference_tokens(text)) - allowed
+            if unknown:
+                failures.append((entry_id, f"资产引用不在本镜登记清单中：{sorted(unknown)}"))
+        if failures:
+            raise PromptAuthoringRejected(failures)
         authored = self._merge_visual_layer(targets, visual, episode)
         script_data = self._authored_script(episode, targets, authored)
         pm = ProjectManager.for_project_dir(self.project_path)
@@ -606,6 +528,53 @@ class ScriptGenerator:
         logger.info("剧本已保存至 %s", saved_path)
         return saved_path
 
+    def _prepare_authoring_references(
+        self, episode: int, targets: PromptAuthoringTargets, source_markdown: str | None
+    ) -> PromptAuthoringTargets:
+        """编写目标与内存脚本使用同一份引用快照，预览和正式生成共用。"""
+        candidates = tuple(
+            episode_referenced_assets(
+                self.project_json,
+                targets.script,
+                source_markdown=source_markdown,
+                story_plan_names=episode_plan_asset_names(self.project_path, episode=episode),
+            )
+        )
+        declared = (
+            {name for block in parse_short_drama_episode(source_markdown).blocks for name in block.props}
+            if source_markdown
+            else set()
+        )
+        props = self._project_bucket("props")
+        prop_names = canonical_prop_names([name for name in declared if name in props], declared=declared)
+        prepared: list[dict[str, Any]] = []
+        for entry in targets.entries:
+            if "image_prompt" not in targets.fields_of(str(entry[targets.id_field])):
+                prepared.append(dict(entry))
+                continue
+            enriched = supplement_authoring_references(entry, candidates)
+            text = "\n".join(str(entry.get(field) or "") for field in ("source_text", "scene_description"))
+            enriched["props"] = list(
+                dict.fromkeys([*enriched.get("props", []), *mentioned_props(text, prop_names, declared=declared)])
+            )
+            prepared.append(enriched)
+        by_id = {str(entry[targets.id_field]): entry for entry in prepared}
+        script = dict(targets.script)
+        script[targets.kind] = [
+            by_id.get(str(item.get(targets.id_field)), item) if isinstance(item, dict) else item
+            for item in targets.items
+        ]
+        logger.info(
+            "Prompt authoring reference input: episode=%s targets=%s references=%s",
+            episode,
+            targets.ids,
+            {
+                entry_id: {field: item.get(field, []) for field in ("characters_in_scene", "scenes", "props")}
+                for entry_id, item in by_id.items()
+            },
+        )
+        return replace(targets, script=script, entries=tuple(prepared))
+
     async def _build_visual_prompt(
         self,
         episode: int,
@@ -622,6 +591,33 @@ class ScriptGenerator:
             previous_prompts=self._previous_prompt_map(targets),
             neighbor_context=neighboring_scene_context(targets.items, targets.ids, id_field=targets.id_field),
         )
+        source = load_short_drama_source(
+            ProjectManager.for_project_dir(self.project_path), self.project_path.name, episode
+        )
+        candidates = episode_referenced_assets(
+            self.project_json,
+            targets.script,
+            source_markdown=source.markdown if source else None,
+            story_plan_names=episode_plan_asset_names(self.project_path, episode=episode),
+        )
+        current = set().union(*(_entry_asset_names(entry) for entry in targets.entries))
+        catalog = build_reference_catalog(self.project_json)
+        candidate_lines = []
+        for ref in sorted(candidates, key=lambda ref: (ref.asset_type, ref.name)):
+            if ref.name in current:
+                continue
+            entry = catalog.lookup(ref.asset_type, ref.name)
+            if entry is None:
+                continue
+            description = entry.asset.get("description", "") if isinstance(entry.asset, Mapping) else ""
+            candidate_lines.append(f"- {ref.asset_type}・@[{ref.name}]：{description}")
+        if candidate_lines:
+            prompt += (
+                "\n\n【本集已有资产的可选引用】\n"
+                "以下是已登记的本集候选，不代表都在本镜出场。只在本镜原文与实际动作有依据时选用，"
+                "用 @[正式登记名] 引用；不要为使用候选新增人物、物件或事件。"
+                "明确引用会随本次提示词补入本镜引用数组，不需要重新分镜；歧义不猜。\n" + "\n".join(candidate_lines)
+            )
         return _with_field_scope(prompt, targets)
 
     @staticmethod
@@ -641,40 +637,6 @@ class ScriptGenerator:
             prompt = shot_scene_text(scene)
             previous = prompt if prompt.strip() else ""
         return previous_by_id
-
-    def _build_visual_repair_prompt(
-        self,
-        *,
-        episode: int,
-        targets: PromptAuthoringTargets,
-        entry_id: str,
-        old_visual: Mapping[str, Any],
-        rejection: str,
-        instructions: str | None,
-    ) -> str:
-        """单 entry 局部修复 prompt：只渲染该条目内容 + 旧视觉层 + 失败原因。"""
-        entry = next(item for item in targets.entries if str(item[targets.id_field]) == entry_id)
-        fields = targets.fields_of(entry_id)
-        repair_lines = [
-            "# 本次为局部修复",
-            f"只重写条目 {entry_id}；其他条目上一轮已通过校验，原样保留，不要输出。",
-            f"输出 {targets.kind} 数组且只包含 {entry_id} 一项，不要输出其他 {targets.id_field}。",
-            f"该条目上一轮未通过校验：{rejection}",
-        ]
-        if "image_prompt" in fields:
-            repair_lines.append(f"旧 image_prompt.scene：\n{shot_scene_text(old_visual)}")
-        repair_instructions = "\n".join(repair_lines)
-        if instructions:
-            repair_instructions = f"{instructions}\n\n{repair_instructions}"
-        entry_for_prompt = dict(entry)
-        prompt = self._build_drama_prompt_authoring_prompt(
-            [entry_for_prompt],
-            episode,
-            repair_instructions,
-            previous_prompts=self._previous_prompt_map(targets),
-            neighbor_context=neighboring_scene_context(targets.items, targets.ids, id_field=targets.id_field),
-        )
-        return _with_field_scope(prompt, targets)
 
     def _project_bucket(self, key: str) -> dict:
         bucket = self.project_json.get(key)
@@ -948,6 +910,21 @@ class ScriptGenerator:
         scenes_content = render_drama_content_for_prompt_authoring(
             content_scenes, previous_prompts, project=self.project_json, neighbor_context=neighbor_context
         )
+        if any(str(item.get("scene_id")) == f"E{episode}S01" for item in content_scenes):
+            source = load_short_drama_source(
+                ProjectManager.for_project_dir(self.project_path), self.project_path.name, episode
+            )
+            if source is not None:
+                parsed = parse_short_drama_episode(source.markdown)
+                if parsed.opening_schedule:
+                    timing = "; ".join(
+                        f"B{beat_id}={start:g}-{end:g}秒" for beat_id, (start, end) in parsed.opening_schedule.items()
+                    )
+                    scenes_content = (
+                        f"【首镜开场契约】{parsed.opening_hook}\n"
+                        f"开场节拍：{timing}。B编号对应首镜原文锚开头连续的动作/对白行；"
+                        "保持这些起止与口播锚点，不在前面增加准备动作，不提前后半集揭晓。\n\n" + scenes_content
+                    )
         # 碎片空间必须写在分镜内容之前：放在结尾的事实块里，模型会当作可选背景直接省掉。
         if fragments := self._fragment_scenes(episode):
             places = "、".join(scene_place_name(name) for name in fragments)
@@ -1127,6 +1104,10 @@ class ScriptGenerator:
             raise PromptAuthoringTargetError(translate("prompt_authoring_storyboard_missing"))
         if not targets.entries:
             return _NO_ENTRY_TO_AUTHOR_NOTE
+        source = load_short_drama_source(
+            ProjectManager.for_project_dir(self.project_path), self.project_path.name, episode
+        )
+        targets = self._prepare_authoring_references(episode, targets, source.markdown if source else None)
         return await self._build_visual_prompt(episode, targets, instructions)
 
     def _resolve_aspect_ratio(self) -> str:
@@ -1148,4 +1129,8 @@ class ScriptGenerator:
         """Call the paid text provider after one shared formal-input recheck."""
 
         assert self.generator is not None  # generate() 入口已检查
-        return await self.generator.generate(request, project_name=self.project_path.name)
+        started = perf_counter()
+        try:
+            return await self.generator.generate(request, project_name=self.project_path.name)
+        finally:
+            logger.info("Prompt text generation: elapsed_seconds=%.3f", perf_counter() - started)

@@ -4,11 +4,12 @@
  * 旁白与 BGM 各用一个 `<audio>`，每一帧按全局时钟对齐，只缓冲当前位置附近要放的音频。
  * 调度与同步的结论全部来自 playback-schedule 与 audio-sync 的纯函数；这里只负责把结论落到媒体元素上。
  */
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 import { audioPreload, mediaWaiting, syncAudio, trackStall } from "./audio-sync";
 import {
   advancePlayhead,
+  sourceAudioGain,
   locate,
   preloadTarget,
   type PlaybackPlan,
@@ -84,6 +85,16 @@ function bufferAudio({ element: media, url }: AudioEntry, placement: AudioPlacem
   else if (preload === "none" && src !== null && src !== url) media.removeAttribute("src");
 }
 
+/** Apply only to the video surface; subtitles, audio and the timeline clock stay unchanged. */
+function reframeVideo(video: HTMLVideoElement, segment: PlaybackSegment, sourceTime: number): void {
+  const crop = segment.reframe;
+  const enabled = crop && sourceTime + 1e-6 >= crop.source_in && sourceTime < crop.source_out - 1e-6;
+  const transform = enabled ? `scale(${crop.zoom})` : "none";
+  const origin = enabled ? `${crop.x * 100}% ${crop.y * 100}%` : "50% 50%";
+  if (video.style.transform !== transform) video.style.transform = transform;
+  if (video.style.transformOrigin !== origin) video.style.transformOrigin = origin;
+}
+
 function blockedByPolicy(error: unknown): boolean {
   return (error as { name?: unknown } | null)?.name === "NotAllowedError";
 }
@@ -109,6 +120,9 @@ export function useTimelinePlayback(
   const [visibleSlot, setVisibleSlot] = useState<Slot>(0);
   const [buffering, setBuffering] = useState(false);
   const [blocked, setBlocked] = useState(false);
+  const [presentedFrame, setPresentedFrame] = useState(0);
+  const presented = useRef<[string | null, string | null]>([null, null]);
+  const frameControllers = useRef<[AbortController | null, AbortController | null]>([null, null]);
   const runtime = useRef<Runtime>({
     index: -1,
     t: 0,
@@ -178,27 +192,62 @@ export function useTimelinePlayback(
     [element],
   );
 
+  /** Wait for a frame sent to the compositor, rather than metadata or decoded-data readiness. */
+  const awaitPresentation = useCallback(
+    (video: HTMLVideoElement, slot: Slot, segment: PlaybackSegment, sourceTime: number, signal: AbortSignal) => {
+      if (typeof video.requestVideoFrameCallback !== "function") return;
+      let callbackId = 0;
+      const onFrame = (_now: number, metadata: VideoFrameCallbackMetadata) => {
+        if (signal.aborted) return;
+        reframeVideo(video, segment, metadata.mediaTime);
+        const atEntry = metadata.mediaTime >= sourceTime - RESEEK_TOLERANCE &&
+          Math.abs(metadata.mediaTime - video.currentTime) <= 0.25;
+        if (!video.seeking && video.currentSrc === video.src && atEntry) {
+          if (presented.current[slot] !== segment.clipId) {
+            presented.current[slot] = segment.clipId;
+            setPresentedFrame((value) => value + 1);
+          }
+        }
+        callbackId = video.requestVideoFrameCallback(onFrame);
+      };
+      callbackId = video.requestVideoFrameCallback(onFrame);
+      signal.addEventListener("abort", () => video.cancelVideoFrameCallback(callbackId), { once: true });
+    },
+    [],
+  );
+
   const load = useCallback(
     (slot: Slot, segment: PlaybackSegment, sourceTime: number) => {
       const video = element(slot);
       const url = sourceUrl(segment);
       if (!video || !url) return;
+      reframeVideo(video, segment, sourceTime);
+      video.volume = sourceAudioGain(segment, segment.start + sourceTime - segment.sourceIn);
+      if (video.getAttribute("src") === url && runtime.current.loaded[slot] === segment.clipId &&
+          presented.current[slot] === segment.clipId && !video.seeking &&
+          Math.abs(video.currentTime - sourceTime) <= RESEEK_TOLERANCE) return;
       cancelPendingSeek(slot);
+      frameControllers.current[slot]?.abort();
+      const controller = new AbortController();
+      frameControllers.current[slot] = controller;
+      presented.current[slot] = null;
       if (video.getAttribute("src") !== url) video.src = url;
-      video.volume = segment.sourceVolume;
       runtime.current.loaded[slot] = segment.clipId;
       if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
         if (Math.abs(video.currentTime - sourceTime) > RESEEK_TOLERANCE) video.currentTime = sourceTime;
+        awaitPresentation(video, slot, segment, sourceTime, controller.signal);
         return;
       }
       const onMetadata = () => {
         runtime.current.pendingSeek[slot] = null;
+        if (controller.signal.aborted) return;
         video.currentTime = sourceTime;
+        awaitPresentation(video, slot, segment, sourceTime, controller.signal);
       };
       runtime.current.pendingSeek[slot] = onMetadata;
       video.addEventListener("loadedmetadata", onMetadata, { once: true });
     },
-    [cancelPendingSeek, element, sourceUrl],
+    [awaitPresentation, cancelPendingSeek, element, sourceUrl],
   );
 
   const preloadAfter = useCallback(
@@ -226,14 +275,25 @@ export function useTimelinePlayback(
       (video !== null &&
         state.loaded[state.slot] === segment.clipId &&
         video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
-        !video.seeking);
+        !video.seeking &&
+        (typeof video.requestVideoFrameCallback !== "function" || presented.current[state.slot] === segment.clipId));
     if (!ready) return;
     if (state.visible !== state.slot) {
       state.visible = state.slot;
       setVisibleSlot(state.slot);
     }
-    if (state.preloadedAfter !== state.index) preloadAfter(state.index);
-  }, [element, preloadAfter]);
+  }, [element]);
+
+  // Recycle the outgoing element only after React committed its hidden state to the DOM.
+  useLayoutEffect(() => {
+    const state = runtime.current;
+    if (state.visible === visibleSlot && state.slot === visibleSlot && state.index === index &&
+        state.preloadedAfter !== index && index >= 0) preloadAfter(index);
+  }, [index, preloadAfter, started, visibleSlot]);
+
+  useEffect(() => {
+    refreshVisible();
+  }, [presentedFrame, refreshVisible]);
 
   /** 只缓冲 `at` 附近要放的音频。 */
   const preloadAudioAround = useCallback((at: number) => {
@@ -282,18 +342,14 @@ export function useTimelinePlayback(
       state.index = location.index;
       state.t = Math.min(Math.max(to, 0), currentPlan.duration);
       const active = element(state.slot);
-      // 主动跳转直接显示当前元素：空闲元素接下来要预载别的片段，不能再拿它撑画面。
-      state.visible = state.slot;
-      setVisibleSlot(state.slot);
       if (location.sourceTime !== null) load(state.slot, segment, location.sourceTime);
       if (state.playing && segment.hasVideo && !location.holding) startMedia(active);
       else active?.pause();
-      preloadAfter(location.index);
       preloadAudioAround(state.t);
       setIndex(location.index);
       setT(state.t);
     },
-    [element, load, pauseAudio, preloadAfter, preloadAudioAround, startMedia],
+    [element, load, pauseAudio, preloadAudioAround, startMedia],
   );
 
   const switchTo = useCallback(
@@ -330,12 +386,14 @@ export function useTimelinePlayback(
     if (currentPlan.segments.length === 0) return;
     state.playing = true;
     setPlaying(true);
-    // 先于 seek 置位：seek 随即为下一段预载，空闲元素有了地址，才能在下面这次点击里一并解锁。
+    // 开始播放后由显示提交触发下一段预载。
     state.started = true;
     setStarted(true);
     setBlocked(false);
     state.lastFrame = performance.now();
     seek(state.t >= currentPlan.duration ? 0 : state.t);
+    // A user gesture may preload the already-hidden slot so Safari can unlock its audio.
+    if (state.slot === visibleSlot && state.visible === visibleSlot) preloadAfter(state.index);
     // 趁这次点击把其余媒体元素各播一下再停住：Safari 之后才允许它们在切换片段、旁白开始时自动出声。
     // 还没进预载窗口的音频没有地址，同样在这里解锁；解锁跟着元素走，之后挂上地址仍可自动出声。
     const idle = element(state.slot === 0 ? 1 : 0);
@@ -352,7 +410,7 @@ export function useTimelinePlayback(
     }
     const active = element(state.slot);
     if (active) unlocked.current.add(active);
-  }, [element, seek]);
+  }, [element, preloadAfter, seek, visibleSlot]);
 
   const pause = useCallback(() => {
     halt();
@@ -412,6 +470,10 @@ export function useTimelinePlayback(
       state.lastFrame = now;
       const video = element(state.slot);
       const holding = locate(currentPlan, state.t)?.holding ?? false;
+      if (video) {
+        video.volume = sourceAudioGain(segment, state.t);
+        if (typeof video.requestVideoFrameCallback !== "function") reframeVideo(video, segment, video.currentTime);
+      }
       const inPicture =
         segment.hasVideo && !holding && video !== null && state.loaded[state.slot] === segment.clipId;
 
@@ -499,6 +561,7 @@ export function useTimelinePlayback(
   useEffect(() => {
     const videos = [refA.current, refB.current];
     const pool = audioPool.current;
+    const controllers = frameControllers.current;
     // 卸下地址后 load() 让浏览器丢弃已缓冲的媒体数据，不等元素被回收才释放。
     const release = (media: HTMLMediaElement) => {
       media.pause();
@@ -506,6 +569,7 @@ export function useTimelinePlayback(
       media.load();
     };
     return () => {
+      controllers.forEach((controller) => controller?.abort());
       videos.forEach((video) => {
         if (video) release(video);
       });

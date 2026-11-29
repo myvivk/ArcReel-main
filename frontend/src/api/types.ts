@@ -1,3 +1,4 @@
+import type { TaskExecutionProgress } from "@/types/task";
 /**
  * API 共享类型：请求载荷、查询筛选与跨端点复用的响应结构。
  * 对外经 `@/api` 再导出，调用方继续从 `@/api` 导入。
@@ -94,6 +95,7 @@ export interface ProjectEventStreamOptions {
   /** 每次建连（含断线重建）后服务端都会先发一次 snapshot。 */
   onSnapshot?: (payload: ProjectEventSnapshotPayload) => void;
   onChanges?: (payload: ProjectChangeBatchPayload) => void;
+  onRenderProgress?: (payload: { project_name: string; task_id: string; progress: TaskExecutionProgress }) => void;
   /** 项目目录被删除后收到一次，随后服务端正常关流；订阅方应在此关闭句柄以停止自动重建。 */
   onProjectDeleted?: (payload: ProjectDeletedPayload) => void;
   /** 项目下某个 Agent 会话自主回到 running；当前会话经常驻 entry 流收到这一轮，此通知供会话列表等其他视图使用。 */

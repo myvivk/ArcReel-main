@@ -1,17 +1,4 @@
 {
   "version": 1,
-  "rules": [
-    {
-      "id": "runninghub-reference-video-2",
-      "label": "参考图生视频-2 专用",
-      "description": "RunningHub 参考图生视频-2（ce-5）：单镜头参考图生视频，无首帧/尾帧，最多 9 张参考图",
-      "models": [
-        "参考图生视频-2",
-        "参考图生视频 2",
-        "参考图生视频－2"
-      ],
-      "model_prefixes": [],
-      "file": "writing-rules.reference-video-2.md"
-    }
-  ]
+  "rules": []
 }

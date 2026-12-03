@@ -305,11 +305,7 @@ def _shot_asset_entries(
         names = shot.get(field_name)
         if not isinstance(names, list):
             continue
-        entries.extend(
-            (name.strip(), asset_type)
-            for name in names
-            if isinstance(name, str) and name.strip()
-        )
+        entries.extend((name.strip(), asset_type) for name in names if isinstance(name, str) and name.strip())
     return entries
 
 
@@ -354,8 +350,7 @@ def _serialize_authored_frames(frames: list[_AuthoredFrame], count: int, asset_n
     for index, frame in enumerate(frames, start=1):
         if frame.shot_size.strip() not in _AUTHORED_SHOT_SIZES:
             raise ValueError(
-                f"第{index}格景别「{frame.shot_size.strip() or '空'}」不合法；"
-                f"只能是 {'/'.join(_AUTHORED_SHOT_SIZES)}"
+                f"第{index}格景别「{frame.shot_size.strip() or '空'}」不合法；只能是 {'/'.join(_AUTHORED_SHOT_SIZES)}"
             )
         if problem := keyframe_cell_problem(frame.description):
             raise ValueError(f"第{index}格{problem}")

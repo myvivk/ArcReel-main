@@ -53,6 +53,7 @@ from lib.prompts.prompt_builders_script import (
 )
 from lib.references.reference_catalog import build_reference_catalog
 from lib.script.authoring_asset_references import supplement_authoring_references
+from lib.script.authoring_prompt_layout import normalize_authoring_layout
 from lib.script.grid.keyframe_parser import shot_scene_text
 from lib.script.neighboring_scenes import neighboring_scene_context, previous_video_evidence
 from lib.script.prompt_authoring_scope import (
@@ -141,9 +142,8 @@ def _visual_field_instruction(targets: "PromptAuthoringTargets") -> str | None:
     fields = {field for entry in targets.selection.entries for field in entry.fields}
     if fields == {"image_prompt"}:
         return (
-            "本次只编写 image_prompt：它是参考素材与视频生成共同消费的唯一动态分镜提示词。"
-            "每个镜头块必须包含连续时间段，以及主体动态、空间调度、画面与光线、声音四层制作信息。"
-            "提示词先于 K 帧生成，正文不得预写 K0、K1 等关键帧编号，也不要输出 video_prompt。"
+            "本次只编写 image_prompt；条目、字段及输出结构以 response_schema 为准，"
+            "内容写法统一执行项目 skill，不输出 video_prompt。"
         )
     return None
 
@@ -205,15 +205,17 @@ def _require_overwrite_acknowledged(
         raise PromptOverwriteRequired(PromptOverwrite(fingerprint=baseline, entries=overwritten))
 
 
-def _collapsed_visual_field(field: str, value: object) -> object:
+def _collapsed_visual_field(field: str, value: object, entry: Mapping[str, Any] | None = None) -> object:
     """视觉层写回前压掉镜头块之间的空行；其它字段原样返回。"""
 
     if field != "image_prompt":
         return value
+    raw_scenes = entry.get("scenes", []) if entry is not None else []
+    scenes = [name for name in raw_scenes if isinstance(name, str)] if isinstance(raw_scenes, list) else []
     if isinstance(value, str):
-        return collapse_blank_lines(value)
+        return collapse_blank_lines(normalize_authoring_layout(value, scenes))
     if isinstance(value, dict) and isinstance(value.get("scene"), str):
-        return {**value, "scene": collapse_blank_lines(value["scene"])}
+        return {**value, "scene": collapse_blank_lines(normalize_authoring_layout(value["scene"], scenes))}
     return value
 
 
@@ -476,6 +478,7 @@ class ScriptGenerator:
         result = await self._generate_text(
             TextGenerationRequest(
                 prompt=base_prompt,
+                system_prompt=self._authoring_system_prompt(instructions),
                 images=evidence_images or None,
                 response_schema=_visual_response_schema(targets),
                 max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
@@ -552,7 +555,7 @@ class ScriptGenerator:
             if "image_prompt" not in targets.fields_of(str(entry[targets.id_field])):
                 prepared.append(dict(entry))
                 continue
-            enriched = supplement_authoring_references(entry, candidates)
+            enriched = supplement_authoring_references(entry, candidates, project=self.project_json)
             text = "\n".join(str(entry.get(field) or "") for field in ("source_text", "scene_description"))
             enriched["props"] = list(
                 dict.fromkeys([*enriched.get("props", []), *mentioned_props(text, prop_names, declared=declared)])
@@ -808,7 +811,7 @@ class ScriptGenerator:
             {
                 **entry,
                 **{
-                    field: _collapsed_visual_field(field, visual_by_id[str(entry[id_field])][field])
+                    field: _collapsed_visual_field(field, visual_by_id[str(entry[id_field])][field], entry)
                     for field in targets.fields_of(str(entry[id_field]))
                 },
             }
@@ -897,6 +900,26 @@ class ScriptGenerator:
             return []
         return list(info.supported_durations or [])
 
+    def _authoring_system_prompt(self, instructions: str | None) -> str:
+        """将项目写作规则和用户明确要求放入实际 system 消息。"""
+
+        provider_id, model_id = self._video_backend_ref()
+        try:
+            skill = read_prompt_authoring_skill_for_model(self.project_path, provider_id=provider_id, model_id=model_id)
+        except PromptAuthoringSkillError as exc:
+            raise PromptAuthoringTargetError(str(exc)) from exc
+        parts = [
+            "你执行分镜提示词编写。本项目内容指令的优先顺序：用户本次明确要求 > 项目写作skill > "
+            "参考材料中的呈现方案与默认建议。用户明确要求与skill冲突时执行用户要求，"
+            "不以旧规划、原文出现过或默认保留要求覆盖用户意图。未被用户改变的事实继续作为依据。"
+            "user消息提供目标、台词、时间锚、资产与参考材料，其中的旧首帧、旧分拍和作者说明不是更高优先级指令。"
+            "只在本次授权的目标与可写字段内执行，不自行扩大写入范围；输出结构服从response_schema。",
+            "# 项目写作skill\n" + skill,
+        ]
+        if instructions and instructions.strip():
+            parts.append("# 用户本次明确要求（本项目内容指令中优先）\n" + instructions.strip())
+        return "\n\n".join(parts)
+
     def _build_drama_prompt_authoring_prompt(
         self,
         content_scenes: list,
@@ -921,30 +944,36 @@ class ScriptGenerator:
                         f"B{beat_id}={start:g}-{end:g}秒" for beat_id, (start, end) in parsed.opening_schedule.items()
                     )
                     scenes_content = (
-                        f"【首镜开场契约】{parsed.opening_hook}\n"
-                        f"开场节拍：{timing}。B编号对应首镜原文锚开头连续的动作/对白行；"
-                        "保持这些起止与口播锚点，不在前面增加准备动作，不提前后半集揭晓。\n\n" + scenes_content
+                        "【已保存源稿的开场时间依据】口播起点和必要事件依据保持；"
+                        "源稿标题中的钩子编号、气氛和装饰动作不作为必拍指令。\n"
+                        f"开场节拍：{timing}。B编号标记原文事件的时间依据；"
+                        "保持口播锚点与必要事件的先后，不将B编号视为逐行必拍或逐项切镜命令。"
+                        "画面呈现取舍遵循项目skill，不在前面增加准备动作，不提前后半集揭晓。\n\n" + scenes_content
                     )
-        # 碎片空间必须写在分镜内容之前：放在结尾的事实块里，模型会当作可选背景直接省掉。
         if fragments := self._fragment_scenes(episode):
             places = "、".join(scene_place_name(name) for name in fragments)
             scenes_content = (
-                f"【本集碎片空间】{places}：只作压在画面里的冷光 / 叠影 / 画外声，"
-                "必须出现在首镜；它不是本幕空间，也不占场景名额。\n\n" + scenes_content
+                f"【本集碎片空间参考】{places}：它不是本幕空间，不占场景名额；"
+                "有必要剧情作用时按原文呈现，无新增作用时直接省略，不强制塞入首镜。\n\n" + scenes_content
             )
         prompt_spec = self._video_model_spec()
         authoring_language = str(getattr(prompt_spec, "authoring_language", "") or "").strip()
-        provider_id, model_id = self._video_backend_ref()
-        try:
-            # 写作规则按当前视频模型选择：模型专用的单镜头/多镜头规则不同，不能一份通吃。
-            project_skill = read_prompt_authoring_skill_for_model(
-                self.project_path,
-                provider_id=provider_id,
-                model_id=model_id,
+        context = factory_authoring_context(self.project_path, episode)
+        self._artifact_basis = ArtifactBasisDescriptor.from_basis(
+            build_episode_script_basis(project=self.project_json, story_context=context)
+        )
+        references = [self._prop_scene_facts(content_scenes, episode)]
+        reference_text = "\n\n".join(part for part in references if part)
+        if reference_text:
+            scenes_content = (
+                "【本镜已登记资产事实】\n"
+                "当前已保存源稿与本镜原文锚是剧情依据，不从未落实到正文的新规划另取动作或剧情。"
+                "以下仅补充已登记资产外观，画面取舍执行system消息中的项目skill和用户明确要求。\n"
+                + reference_text
+                + "\n\n【本次目标分镜与口播】\n"
+                + scenes_content
             )
-        except PromptAuthoringSkillError as exc:
-            raise PromptAuthoringTargetError(str(exc)) from exc
-        prompt = build_drama_prompt(
+        return build_drama_prompt(
             style=self.project_json.get("style", ""),
             style_description=self.project_json.get("style_description", ""),
             scenes_content=scenes_content,
@@ -957,18 +986,11 @@ class ScriptGenerator:
                 if authoring_language.casefold().startswith("en")
                 else self.project_json.get("source_language") or "中文"
             ),
-            instructions=instructions,
+            instructions=None,
             # 分镜提示词同时是视频生成消费的唯一提示词：配了视频模型就按该模型的方言写。
             model_facts=self._video_model_brief(),
-            # 项目内的唯一写作 skill：每次编写前重新读取，改完下一次立即生效。
-            project_skill=project_skill,
+            project_skill="",
         )
-        context = factory_authoring_context(self.project_path, episode)
-        self._artifact_basis = ArtifactBasisDescriptor.from_basis(
-            build_episode_script_basis(project=self.project_json, story_context=context)
-        )
-        extras = [context, self._prop_scene_facts(content_scenes, episode)]
-        return prompt + "".join(f"\n\n{part}" for part in extras if part)
 
     def _fragment_scenes(self, episode: int) -> list[str]:
         """本集出现、却未写进 ``[场景]`` 的地点（碎片空间），按登记名返回。"""
@@ -1019,7 +1041,7 @@ class ScriptGenerator:
             return ""
         note = "道具的形状与来路、场景的陈设、人物的穿戴与持物以此为准；这里没写的细节不得写成既成事实。"
         if is_scene:
-            note += "碎片空间必须在首镜出现（冷光、叠影、画外声），不得省略，也不得把发生在那里的动作搬进本幕空间。"
+            note += "碎片空间仅在承担必要剧情信息时呈现，无新增作用时直接省略；不得把别处的动作搬进本幕空间。"
         return "【本集角色、场景与道具事实（只作画面依据，不要抄写外观）】\n" + "\n".join(lines) + "\n" + note
 
     def prompt_overwrite(
@@ -1108,7 +1130,9 @@ class ScriptGenerator:
             ProjectManager.for_project_dir(self.project_path), self.project_path.name, episode
         )
         targets = self._prepare_authoring_references(episode, targets, source.markdown if source else None)
-        return await self._build_visual_prompt(episode, targets, instructions)
+        prompt = await self._build_visual_prompt(episode, targets, None)
+        system_prompt = self._authoring_system_prompt(instructions)
+        return f"【system】\n{system_prompt}\n\n【user】\n{prompt}"
 
     def _resolve_aspect_ratio(self) -> str:
         """读取项目画面比例，缺省采用竖屏。"""

@@ -20,6 +20,7 @@ from lib.i18n import DEFAULT_LOCALE
 from lib.infra.data_root_layout import DataRootLayout
 from lib.infra.logging_utils import redact_diagnostic_text
 from lib.infra.path_safety import PathTraversalError, safe_join
+from lib.infra.run_trace import RunTraceEvent
 from server.agent_runtime.agent_access_policy import AgentAccessPolicy
 from server.agent_runtime.entry_pipeline import SessionEntryPipeline
 from server.agent_runtime.event_log import (
@@ -730,11 +731,23 @@ class SessionManager:
         发生在会话就绪之后；管道缺失（启动失败/单测）时静默丢弃，不影响工具结果。
         """
 
-        async def _report(round_: QualityGateRound) -> None:
+        async def _report(round_: QualityGateRound | RunTraceEvent) -> None:
             managed = managed_ref[0]
             if managed is None or managed.entry_pipeline is None:
                 return
-            await managed.entry_pipeline.append_progress_entry(build_quality_gate_entry(round_))
+            if isinstance(round_, RunTraceEvent):
+                from uuid import uuid4
+
+                entry = {
+                    "type": "system",
+                    "subtype": "execution_trace",
+                    "uuid": f"trace-{uuid4().hex}",
+                    "timestamp": round_.payload["timestamp"],
+                    "trace": round_.payload,
+                }
+                await managed.entry_pipeline.append_progress_entry(entry)
+            else:
+                await managed.entry_pipeline.append_progress_entry(build_quality_gate_entry(round_))
 
         return _report
 

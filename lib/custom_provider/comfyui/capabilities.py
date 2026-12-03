@@ -222,9 +222,7 @@ def native_duration(definition: Mapping[str, Any]) -> int | None:
     duration_targets = targets_of(bindings.get("duration"))
     if duration_targets:
         values = [
-            value
-            for target in duration_targets
-            if (value := positive_number(literal_of(workflow, target))) is not None
+            value for target in duration_targets if (value := positive_number(literal_of(workflow, target))) is not None
         ]
         if len(values) != len(duration_targets) or len(set(values)) != 1:
             return None

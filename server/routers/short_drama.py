@@ -12,7 +12,12 @@ from lib.infra.api_errors import ConflictError, NotFoundError, UnprocessableErro
 from lib.project.project_manager import get_project_manager
 from lib.script.short_drama_import import assets_missing_description
 from lib.script.short_drama_readiness import review_short_drama_readiness
-from lib.script.short_drama_source import load_short_drama_source, short_drama_source_relative_path
+from lib.script.short_drama_source import (
+    ShortDramaSourceConflict,
+    load_short_drama_source,
+    save_short_drama_source,
+    short_drama_source_relative_path,
+)
 from lib.short_drama_ingest import load_short_drama_artifacts
 from server.auth import CurrentUser
 from server.services.short_drama_workflow import (
@@ -75,6 +80,37 @@ def _require_source_episode(project_name: str, episode: int) -> dict[str, Any]:
     if not any(isinstance(entry, dict) and entry.get("episode") == episode for entry in project.get("episodes") or []):
         raise NotFoundError("episode_not_found", episode=episode)
     return project
+
+
+class SaveShortDramaSourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    markdown: str = Field(min_length=1)
+    expected_revision: str = Field(min_length=1)
+
+
+@router.put("/projects/{project_name}/episodes/{episode}/short-drama-source")
+async def put_source(
+    project_name: str,
+    episode: Annotated[int, PathParam(ge=1)],
+    req: SaveShortDramaSourceRequest,
+    _user: CurrentUser,
+):
+    """只保存手动编辑的剧本，不重切分镜或生成媒体。"""
+    await asyncio.to_thread(_require_source_episode, project_name, episode)
+    if not req.markdown.strip():
+        raise UnprocessableError("short_drama_import_refused", reason="empty script")
+    try:
+        saved = await asyncio.to_thread(
+            save_short_drama_source,
+            get_project_manager(),
+            project_name,
+            episode,
+            req.markdown,
+            expected_revision=req.expected_revision,
+        )
+    except ShortDramaSourceConflict as exc:
+        raise ConflictError("short_drama_source_conflict") from exc
+    return {**asdict(saved), "exists": True}
 
 
 @router.get("/projects/{project_name}/episodes/{episode}/short-drama-source")

@@ -117,8 +117,25 @@ export interface PendingQuestion {
   }>;
 }
 
+export interface ExecutionTrace {
+  id: string;
+  parent_id?: string | null;
+  kind: "tool" | "model" | "skill";
+  name: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  timestamp: string;
+  elapsed_ms?: number;
+  input?: unknown;
+  output?: unknown;
+  error?: string;
+  provider?: string;
+  interface?: string;
+}
+
 /** 会话事件日志条目（UI 时间线唯一读源；seq 为会话内单调序号）。 */
 export interface TimelineEntry {
+  trace?: ExecutionTrace;
+  model?: string | null;
   seq: number;
   type: "user" | "assistant" | "tool_result" | "system";
   content?: ContentBlock[] | string;

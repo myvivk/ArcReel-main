@@ -325,7 +325,9 @@ class Ledger:
         by_project: dict[str, list[dict[str, Any]]] = {}
         for item in settled:
             if item.project_name:
-                by_project.setdefault(item.project_name, []).append(build_usage_record_change(item.call_id, item.status))
+                by_project.setdefault(item.project_name, []).append(
+                    build_usage_record_change(item.call_id, item.status)
+                )
         for project_name, changes in by_project.items():
             self._publish(project_name, changes)
         return len(settled)

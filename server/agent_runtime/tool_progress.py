@@ -16,6 +16,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
+from lib.infra.run_trace import RunTraceEvent
+
 #: 整体 AI 分镜（含首轮与返修轮）。
 GATE_STORYBOARD_PLAN = "storyboard_plan"
 #: 按分镜重写（部分重生成）。
@@ -60,7 +62,7 @@ class QualityGateRound:
 
 
 #: 宿主注入的进度回调；宿主未注入（Web 按钮 / 远程 MCP / 单测）时为 ``None``。
-type ProgressReporter = Callable[[QualityGateRound], Awaitable[None]]
+type ProgressReporter = Callable[[QualityGateRound | RunTraceEvent], Awaitable[None]]
 
 __all__ = [
     "GATE_STORYBOARD_PLAN",

@@ -288,9 +288,7 @@ def _collision_issues(bindings: Mapping[str, Any], media_type: str) -> Iterator[
             owners[landing] = key
 
 
-def _duration_frames_conflict_issues(
-    bindings: Mapping[str, Any], media_type: str
-) -> Iterator[DefinitionIssue]:
+def _duration_frames_conflict_issues(bindings: Mapping[str, Any], media_type: str) -> Iterator[DefinitionIssue]:
     """时长与帧数只能选一个：两个语义键同时写会把同一维改两次。"""
 
     if "duration" not in BINDING_KEYS_BY_MEDIA_TYPE[media_type]:

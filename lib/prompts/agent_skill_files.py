@@ -14,6 +14,7 @@ from pathlib import Path
 
 from lib.agent.agent_profile import agent_profile_dir
 from lib.infra.path_safety import safe_join
+from lib.infra.run_trace import record_skill_load
 
 MAX_SKILL_CHARS = 200_000
 
@@ -93,6 +94,7 @@ def _read_text(path: Path) -> str:
         raise AgentSkillFileError(f"skill 为空：{path}")
     if len(text) > MAX_SKILL_CHARS:
         raise AgentSkillFileError(f"skill 超过 {MAX_SKILL_CHARS} 字（{len(text)} 字）：{path}")
+    record_skill_load(str(path), text)
     return text
 
 

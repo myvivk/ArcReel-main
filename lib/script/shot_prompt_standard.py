@@ -550,12 +550,8 @@ def storyboard_motion_prompt_problem(scene: str, duration_seconds: object) -> st
         # 与“每个时间段单独一行”两道硬约束。
         if _KEYFRAME_REFERENCE.search(scene):
             return "动态分镜提示词不得引用 K 帧：K 帧尚未生成，提示词只能描述动作、表演、调度、画面与声音"
-        all_spans = list(
-            re.finditer(r"(?<![\d.])(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)\s*秒\s*[：:]", scene)
-        )
-        line_spans = list(
-            re.finditer(r"(?m)^[ \t]*(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)\s*秒\s*[：:]", scene)
-        )
+        all_spans = list(re.finditer(r"(?<![\d.])(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)\s*秒\s*[：:]", scene))
+        line_spans = list(re.finditer(r"(?m)^[ \t]*(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)\s*秒\s*[：:]", scene))
         if all_spans and len(line_spans) < len(all_spans):
             return "每个时间段必须单独一行；不要写成 0-4秒：…4-8秒：… 这种一行连续段落"
         return None

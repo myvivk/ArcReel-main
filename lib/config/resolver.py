@@ -263,9 +263,7 @@ def video_bucket_for_generation_mode(generation_mode: str | None) -> VideoGenera
     return VIDEO_BUCKET_BY_GENERATION_MODE.get(generation_mode, _DEFAULT_VIDEO_BUCKET)
 
 
-def video_bucket_for_request(
-    generation_mode: str | None, frame_mode: str | None
-) -> VideoGenerationType:
+def video_bucket_for_request(generation_mode: str | None, frame_mode: str | None) -> VideoGenerationType:
     """按项目生成模式 + 本次帧模式定桶。
 
     Storyboard 的 ``frame_mode=reference`` 实际下发的是资产参考图（没有首帧/尾帧/K 帧），

@@ -1406,6 +1406,12 @@ class API {
   }
 
   /** 读取新版工厂集原文，并兼容旧版单集源稿。 */
+  static async saveShortDramaSource(projectName: string, episode: number, markdown: string, expectedRevision: string, options: { signal?: AbortSignal } = {}): Promise<void> {
+    await this.request(`/projects/${encodeURIComponent(projectName)}/episodes/${episode}/short-drama-source`, {
+      method: "PUT", body: JSON.stringify({ markdown, expected_revision: expectedRevision }), signal: options.signal,
+    });
+  }
+
   static async getShortDramaSource(
     projectName: string,
     episode: number,

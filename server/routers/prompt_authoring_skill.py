@@ -1,7 +1,6 @@
 """分镜提示词编写 skill 的项目级读写接口。
 
-项目里同时保存默认规则与各视频模型的专用规则；两份是并列文件，编写时按当前视频模型
-二选一加载。设置页列出每一份并分别读写，保存后下一次编写立即生效。
+所有模型读取同一份项目规则。设置页只读写统一规则，保存后下一次编写立即生效。
 """
 
 from __future__ import annotations
@@ -63,15 +62,11 @@ def _video_ref(project: dict[str, Any]) -> tuple[str, str]:
 
 def _skill_files(project_dir: Path, project: dict[str, Any]) -> list[PromptAuthoringSkillFile]:
     provider_id, model_id = _video_ref(project)
-    return list_prompt_authoring_skill_files(
-        project_dir, provider_id=provider_id, model_id=model_id
-    )
+    return list_prompt_authoring_skill_files(project_dir, provider_id=provider_id, model_id=model_id)
 
 
-def _skill_entry(
-    files: list[PromptAuthoringSkillFile], skill_id: str | None
-) -> PromptAuthoringSkillFile:
-    """按 id 选一份 skill；省略 id 时选当前视频模型实际使用的那一份。"""
+def _skill_entry(files: list[PromptAuthoringSkillFile], skill_id: str | None) -> PromptAuthoringSkillFile:
+    """按 id 选一份 skill；省略 id 时选统一项目规则。"""
 
     if skill_id:
         for entry in files:
@@ -106,9 +101,7 @@ def _payload(skill: str, entry: PromptAuthoringSkillFile) -> dict[str, object]:
     }
 
 
-def _list_payload(
-    project_dir: Path, files: list[PromptAuthoringSkillFile]
-) -> dict[str, object]:
+def _list_payload(project_dir: Path, files: list[PromptAuthoringSkillFile]) -> dict[str, object]:
     return {
         "skills": [
             {
@@ -124,10 +117,8 @@ def _list_payload(
 
 
 @router.get("/projects/{project_name}/prompt-authoring-skills")
-async def list_prompt_authoring_skills(
-    project_name: str, _user: CurrentUser
-) -> dict[str, object]:
-    """列出项目内全部写作 skill：默认规则 + 各视频模型的专用规则。"""
+async def list_prompt_authoring_skills(project_name: str, _user: CurrentUser) -> dict[str, object]:
+    """列出项目内统一写作 skill。"""
 
     project_dir, project = await asyncio.to_thread(_project_dir, project_name)
     files = await asyncio.to_thread(_skill_files, project_dir, project)
@@ -140,7 +131,7 @@ async def get_prompt_authoring_skill(
     _user: CurrentUser,
     skill_id: Annotated[
         str | None,
-        Query(description="skill id；省略时返回当前视频模型实际使用的那一份"),
+        Query(description="skill id；省略时返回统一项目规则"),
     ] = None,
 ) -> dict[str, object]:
     """读取一份分镜提示词编写 skill（缺失时从内置 profile 播种）。"""
@@ -159,7 +150,7 @@ async def put_prompt_authoring_skill(
     _user: CurrentUser,
     skill_id: Annotated[
         str | None,
-        Query(description="skill id；省略时保存当前视频模型实际使用的那一份"),
+        Query(description="skill id；省略时保存统一项目规则"),
     ] = None,
 ) -> dict[str, object]:
     """保存一份 skill；下一次编写立即使用新内容。"""
@@ -168,9 +159,7 @@ async def put_prompt_authoring_skill(
     files = await asyncio.to_thread(_skill_files, project_dir, project)
     entry = _skill_entry(files, skill_id)
     try:
-        skill = await asyncio.to_thread(
-            save_prompt_authoring_skill, project_dir, req.skill, rel_path=entry.rel_path
-        )
+        skill = await asyncio.to_thread(save_prompt_authoring_skill, project_dir, req.skill, rel_path=entry.rel_path)
     except PromptAuthoringSkillError as exc:
         raise UnprocessableError("prompt_authoring_skill_unavailable").with_diagnostic(str(exc)) from exc
     emit_project_change_hint(project_name, changed_paths=[entry.rel_path])
@@ -183,7 +172,7 @@ async def reset_prompt_authoring_skill(
     _user: CurrentUser,
     skill_id: Annotated[
         str | None,
-        Query(description="skill id；省略时重置当前视频模型实际使用的那一份"),
+        Query(description="skill id；省略时重置统一项目规则"),
     ] = None,
 ) -> dict[str, object]:
     """把一份 skill 恢复为内置 profile 版本。"""
@@ -196,9 +185,7 @@ async def reset_prompt_authoring_skill(
             f"内置 profile 没有对应的分镜提示词编写 skill：{entry.rel_path}"
         )
     manager = get_project_manager()
-    await asyncio.to_thread(
-        manager.force_resync_profile, project_dir, paths=[entry.rel_path]
-    )
+    await asyncio.to_thread(manager.force_resync_profile, project_dir, paths=[entry.rel_path])
     skill = await asyncio.to_thread(_read, project_dir, entry)
     emit_project_change_hint(project_name, changed_paths=[entry.rel_path])
     return {**_payload(skill, entry), "success": True}

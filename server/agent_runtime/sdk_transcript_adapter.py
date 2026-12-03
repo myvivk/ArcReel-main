@@ -318,6 +318,7 @@ class SdkTranscriptAdapter:
         result: dict[str, Any] = {
             "type": getattr(msg, "type", ""),
             "content": content,
+            "model": message_data.get("model") if isinstance(message_data, dict) else None,
             "uuid": uuid,
             "timestamp": timestamp,
         }

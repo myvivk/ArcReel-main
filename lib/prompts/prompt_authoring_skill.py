@@ -1,40 +1,26 @@
-"""分镜提示词编写 skill 的项目级读写。
-
-每个项目在 ``.claude/skills/generate-script/references/`` 保存默认写作规则
-（``writing-rules.md``）与可选的模型专用规则；``skill-models.json`` 按项目当前视频模型
-**二选一**加载：命中专用规则只加载专用文件，没有匹配时只加载默认文件。两份规则各自独立，
-互不拼接。每次编写前逐字读取，修改后下一次立即生效。文件缺失时从内置 profile 的同名文件
-播种一次，运行期不再回读 profile 版本。
-"""
+"""项目分镜写作统一读取 writing-rules.md，模型能力由目标模型事实提供。"""
 
 from __future__ import annotations
 
 import contextlib
-import json
-import logging
 import os
 import re
 import tempfile
 import unicodedata
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from lib.agent.agent_profile import agent_profile_dir
-from lib.infra.path_safety import PathTraversalError, safe_join
+from lib.infra.path_safety import safe_join
+from lib.infra.run_trace import record_skill_load
 
 #: 项目内默认 skill 的相对路径。与 agent profile 的物化路径保持一致。
 SKILL_REL_PATH = ".claude/skills/generate-script/references/writing-rules.md"
 
-#: 模型 → 专用 skill 的清单。服务端按项目当前视频模型选择对应规则；
-#: 没有匹配项（或清单缺失/损坏）时回退 ``SKILL_REL_PATH``。
+#: 历史清单路径，仅保留兼容导出；写作入口不再读取。
 MODEL_SKILL_MANIFEST_REL_PATH = ".claude/skills/generate-script/references/skill-models.json"
 
-_MODEL_SKILLS_REL_DIR = ".claude/skills/generate-script/references"
-
 MAX_SKILL_CHARS = 200_000
-
-logger = logging.getLogger(__name__)
 
 
 class PromptAuthoringSkillError(RuntimeError):
@@ -51,7 +37,7 @@ class PromptAuthoringSkillEmpty(PromptAuthoringSkillError):
 
 @dataclass(frozen=True, slots=True)
 class PromptAuthoringSkillSelection:
-    """一次编写实际使用的 skill：模型专用规则或默认规则。"""
+    """一次编写实际使用的统一项目规则。"""
 
     rel_path: str
     rule_id: str | None = None
@@ -60,7 +46,7 @@ class PromptAuthoringSkillSelection:
 
 @dataclass(frozen=True, slots=True)
 class PromptAuthoringSkillFile:
-    """项目内的一份分镜提示词 skill 文件，供设置页分别列出和编辑。"""
+    """设置页列出的统一项目写作规则。"""
 
     id: str
     label: str
@@ -129,9 +115,8 @@ def _read_text(path: Path) -> str:
     if not text:
         raise PromptAuthoringSkillEmpty(f"分镜提示词编写 skill 为空：{path}")
     if len(text) > MAX_SKILL_CHARS:
-        raise PromptAuthoringSkillError(
-            f"分镜提示词编写 skill 超过 {MAX_SKILL_CHARS} 字（{len(text)} 字）：{path}"
-        )
+        raise PromptAuthoringSkillError(f"分镜提示词编写 skill 超过 {MAX_SKILL_CHARS} 字（{len(text)} 字）：{path}")
+    record_skill_load(str(path), text)
     return text
 
 
@@ -160,9 +145,7 @@ def _read_skill_file(project_dir: Path, rel_path: str, *, seed: bool) -> str:
                 raise PromptAuthoringSkillMissing(f"项目还没有配置分镜提示词编写 skill：{path}")
             default = safe_join(agent_profile_dir(), rel_path)
             if not default.is_file():
-                raise PromptAuthoringSkillMissing(
-                    f"项目与内置 profile 都没有分镜提示词编写 skill；请创建 {path}"
-                )
+                raise PromptAuthoringSkillMissing(f"项目与内置 profile 都没有分镜提示词编写 skill；请创建 {path}")
             _atomic_write(path, default.read_text(encoding="utf-8-sig"))
     except PromptAuthoringSkillError:
         raise
@@ -189,85 +172,6 @@ def default_manifest_path() -> Path:
     return safe_join(agent_profile_dir(), MODEL_SKILL_MANIFEST_REL_PATH)
 
 
-def _string_list(value: object) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, str) and item.strip()]
-
-
-def _load_model_skill_rules(project_dir: Path, *, seed: bool) -> list[Mapping[str, object]]:
-    """读取模型 skill 清单；缺失时可从 profile 播种，损坏时回退空清单。"""
-
-    path = manifest_path(project_dir)
-    try:
-        if not path.is_file():
-            if not seed:
-                return []
-            default = default_manifest_path()
-            if not default.is_file():
-                return []
-            _atomic_write(path, default.read_text(encoding="utf-8-sig"))
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        logger.warning("读取分镜提示词模型 skill 清单失败，回退默认 skill：%s：%s", path, exc)
-        return []
-    if not isinstance(data, dict):
-        return []
-    rules = data.get("rules")
-    if not isinstance(rules, list):
-        return []
-    return [rule for rule in rules if isinstance(rule, Mapping)]
-
-
-def _rule_matches(rule: Mapping[str, object], provider_id: str, model_id: str) -> bool:
-    """清单项是否匹配当前视频模型；模型名做归一化比较，供应商可选。"""
-
-    providers = _string_list(rule.get("providers"))
-    if providers:
-        provider_key = normalize_model_name(provider_id)
-        if not provider_key or provider_key not in {normalize_model_name(item) for item in providers}:
-            return False
-    model_key = normalize_model_name(model_id)
-    if not model_key:
-        return False
-    models = {normalize_model_name(item) for item in _string_list(rule.get("models"))}
-    if model_key in models:
-        return True
-    prefixes = [normalize_model_name(item) for item in _string_list(rule.get("model_prefixes"))]
-    return any(prefix and model_key.startswith(prefix) for prefix in prefixes)
-
-
-def _rule_rel_path(project_dir: Path, rule: Mapping[str, object]) -> str | None:
-    """清单项指向的文件相对路径；非法/越界项返回 ``None``。"""
-
-    file_name = rule.get("file")
-    if not isinstance(file_name, str) or not file_name.strip():
-        return None
-    rel_path = f"{_MODEL_SKILLS_REL_DIR}/{file_name.strip().replace('\\', '/')}"
-    try:
-        safe_join(project_dir, rel_path)
-    except (PathTraversalError, TypeError):
-        logger.warning("分镜提示词模型 skill 路径越界，已跳过：%r", rel_path)
-        return None
-    return rel_path
-
-
-def _rule_id(rule: Mapping[str, object]) -> str | None:
-    rule_id = rule.get("id")
-    return rule_id.strip() if isinstance(rule_id, str) and rule_id.strip() else None
-
-
-def _rule_label(rule: Mapping[str, object]) -> str:
-    label = rule.get("label")
-    if isinstance(label, str) and label.strip():
-        return label.strip()
-    models = _string_list(rule.get("models"))
-    if models:
-        return f"{models[0]} 专用"
-    file_name = rule.get("file")
-    return str(file_name) if isinstance(file_name, str) and file_name.strip() else "模型专用规则"
-
-
 def select_prompt_authoring_skill(
     project_dir: Path,
     *,
@@ -275,24 +179,8 @@ def select_prompt_authoring_skill(
     model_id: str | None = None,
     seed: bool = True,
 ) -> PromptAuthoringSkillSelection:
-    """按当前视频模型选择项目内的写作 skill；没有匹配项时返回默认 skill。
+    """所有模型使用同一项目规则，保留参数兼容现有入口。"""
 
-    清单由项目自己维护（``skill-models.json``），服务端只按 ``provider/model`` 做匹配。
-    模型名别名、全半角、空格/连字符差异由 :func:`normalize_model_name` 吸收；清单项
-    路径越界或文件缺失时不会让生成失败——越界项跳过，文件缺失时由调用方回退默认。
-    """
-
-    for rule in _load_model_skill_rules(project_dir, seed=seed):
-        if not _rule_matches(rule, provider_id or "", model_id or ""):
-            continue
-        rel_path = _rule_rel_path(project_dir, rule)
-        if rel_path is None:
-            continue
-        return PromptAuthoringSkillSelection(
-            rel_path=rel_path,
-            rule_id=_rule_id(rule),
-            source="model",
-        )
     return PromptAuthoringSkillSelection(rel_path=SKILL_REL_PATH)
 
 
@@ -303,39 +191,9 @@ def list_prompt_authoring_skill_files(
     model_id: str | None = None,
     seed: bool = True,
 ) -> list[PromptAuthoringSkillFile]:
-    """列出项目内的默认规则与全部模型专用规则，并标出当前模型实际使用的那一份。
+    """设置页只展示实际用于生成的统一规则。"""
 
-    默认规则固定排第一；清单项按声明顺序排列，同一文件只列一次。设置页据此分别编辑
-    每一份 skill，而不是只看到当前模型选中的那一份。
-    """
-
-    selection = select_prompt_authoring_skill(
-        project_dir, provider_id=provider_id, model_id=model_id, seed=seed
-    )
-    files = [
-        PromptAuthoringSkillFile(
-            id="default",
-            label="",
-            rel_path=SKILL_REL_PATH,
-            active=selection.rel_path == SKILL_REL_PATH,
-        )
-    ]
-    seen = {SKILL_REL_PATH}
-    for index, rule in enumerate(_load_model_skill_rules(project_dir, seed=seed), start=1):
-        rel_path = _rule_rel_path(project_dir, rule)
-        if rel_path is None or rel_path in seen:
-            continue
-        seen.add(rel_path)
-        files.append(
-            PromptAuthoringSkillFile(
-                id=_rule_id(rule) or f"rule-{index}",
-                label=_rule_label(rule),
-                rel_path=rel_path,
-                active=selection.rel_path == rel_path,
-                model_aliases=tuple(_string_list(rule.get("models"))),
-            )
-        )
-    return files
+    return [PromptAuthoringSkillFile(id="default", label="", rel_path=SKILL_REL_PATH, active=True)]
 
 
 def find_prompt_authoring_skill_file(
@@ -348,9 +206,7 @@ def find_prompt_authoring_skill_file(
 ) -> PromptAuthoringSkillFile:
     """按 id 找一份 skill；找不到时抛 :class:`PromptAuthoringSkillError`。"""
 
-    for entry in list_prompt_authoring_skill_files(
-        project_dir, provider_id=provider_id, model_id=model_id, seed=seed
-    ):
+    for entry in list_prompt_authoring_skill_files(project_dir, provider_id=provider_id, model_id=model_id, seed=seed):
         if entry.id == skill_id:
             return entry
     raise PromptAuthoringSkillError(f"未知的分镜提示词 skill：{skill_id}")
@@ -390,20 +246,12 @@ def read_prompt_authoring_skill_file_for_model(
     model_id: str | None = None,
     seed: bool = True,
 ) -> tuple[str, PromptAuthoringSkillSelection]:
-    """读取当前模型实际选中的那一份 skill 原文。
+    """读取统一项目规则及其来源。"""
 
-    命中专用规则时只读专用文件，否则只读默认文件；两份规则不会拼在一起。
-    """
-
-    selection = select_prompt_authoring_skill(
-        project_dir, provider_id=provider_id, model_id=model_id, seed=seed
+    return (
+        _read_skill_file(project_dir, SKILL_REL_PATH, seed=seed),
+        PromptAuthoringSkillSelection(rel_path=SKILL_REL_PATH),
     )
-    if selection.source == "model":
-        try:
-            return _read_skill_file(project_dir, selection.rel_path, seed=seed), selection
-        except PromptAuthoringSkillMissing as exc:
-            logger.warning("模型专用分镜提示词 skill 不可用，回退默认 skill：%s", exc)
-    return _read_skill_file(project_dir, SKILL_REL_PATH, seed=seed), selection
 
 
 def read_prompt_authoring_skill_for_model(
@@ -413,38 +261,24 @@ def read_prompt_authoring_skill_for_model(
     model_id: str | None = None,
     seed: bool = True,
 ) -> str:
-    """按当前视频模型读取写作规则：命中专用规则只返回专用文件，否则只返回默认文件。
+    """每次编写读取同一项目文件，模型不改变写作规范。"""
 
-    两份规则是并列关系，不拼接、互不覆盖。每次编写前都重新选择、重新读盘：切换项目
-    模型后下一次编写立即生效，不需要重启。
-    """
-
-    selection = select_prompt_authoring_skill(
-        project_dir, provider_id=provider_id, model_id=model_id, seed=seed
-    )
-    if selection.source == "model":
-        try:
-            return _read_skill_file(project_dir, selection.rel_path, seed=seed)
-        except PromptAuthoringSkillMissing as exc:
-            logger.warning("模型专用分镜提示词 skill 不可用，回退默认 skill：%s", exc)
     return _read_skill_file(project_dir, SKILL_REL_PATH, seed=seed)
 
 
-def save_prompt_authoring_skill(
-    project_dir: Path, text: str, *, rel_path: str = SKILL_REL_PATH
-) -> str:
+def save_prompt_authoring_skill(project_dir: Path, text: str, *, rel_path: str = SKILL_REL_PATH) -> str:
     """保存项目 skill；内容为空或超长时拒绝。
 
-    ``rel_path`` 缺省写默认 skill；设置页按当前视频模型保存时传入模型专用 skill 的路径。
+    ``rel_path`` 只接受统一规则路径。
     """
 
+    if rel_path != SKILL_REL_PATH:
+        raise PromptAuthoringSkillError("分镜提示词统一使用 writing-rules.md")
     cleaned = strip_frontmatter(text.strip()).strip()
     if not cleaned:
         raise PromptAuthoringSkillEmpty("分镜提示词编写 skill 不能为空")
     if len(cleaned) > MAX_SKILL_CHARS:
-        raise PromptAuthoringSkillError(
-            f"分镜提示词编写 skill 超过 {MAX_SKILL_CHARS} 字（{len(cleaned)} 字）"
-        )
+        raise PromptAuthoringSkillError(f"分镜提示词编写 skill 超过 {MAX_SKILL_CHARS} 字（{len(cleaned)} 字）")
     path = safe_join(project_dir, rel_path)
     try:
         _atomic_write(path, cleaned + "\n")

@@ -1,6 +1,8 @@
 import { useCallback, useRef, useState } from "react";
 import { History, PanelRightClose, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { AgentTrace } from "./trace/AgentTrace";
 import { Button } from "@/components/ui/button";
 import { TruncatedText } from "@/components/shared/TruncatedText";
 import { useAssistantSession } from "@/hooks/useAssistantSession";
@@ -57,6 +59,8 @@ export function AgentCopilot() {
   const flowRef = useRef<MessageFlowHandle>(null);
   const composerRef = useRef<AgentComposerHandle>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState("chat");
+  const [traceActionsTarget, setTraceActionsTarget] = useState<HTMLDivElement | null>(null);
 
   const isRunning = sessionStatus === "running";
   // 回复进行中输入框照常可用：此时发出的消息进排队消息托盘
@@ -140,6 +144,7 @@ export function AgentCopilot() {
             </span>
           )}
         </div>
+        <div ref={setTraceActionsTarget} className="flex shrink-0 items-center gap-1" />
         <Button
           variant={historyOpen ? "secondary" : "ghost"}
           size="icon-sm"
@@ -154,7 +159,15 @@ export function AgentCopilot() {
         </Button>
       </header>
 
-      {historyOpen ? (
+      <Tabs className="min-h-0 flex-1" value={activeTab} onValueChange={(value) => { setActiveTab(String(value)); setHistoryOpen(false); }}>
+        <TabsList variant="line" className="mx-3 my-1">
+          <TabsTrigger value="chat">{t("dashboard:agent_trace_chat")}</TabsTrigger>
+          <TabsTrigger value="trace">{t("dashboard:agent_trace_tab")}</TabsTrigger>
+        </TabsList>
+        <TabsContent value={activeTab} className="flex min-h-0 flex-1 flex-col">
+      {activeTab === "trace" && !historyOpen ? (
+        <AgentTrace key={`${currentProjectName}:${currentSessionId ?? "draft"}`} actionsTarget={traceActionsTarget} />
+      ) : historyOpen ? (
         <SessionHistory onPick={handlePickSession} onDelete={deleteSession} onClose={() => setHistoryOpen(false)} />
       ) : (
         <>
@@ -170,6 +183,9 @@ export function AgentCopilot() {
           />
         </>
       )}
+
+        </TabsContent>
+      </Tabs>
 
       <TodoProgress turns={turns} draftTurn={draftTurn} />
 

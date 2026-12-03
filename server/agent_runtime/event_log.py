@@ -330,6 +330,7 @@ class SdkMessageNormalizer:
                 "type": ENTRY_TYPE_ASSISTANT,
                 "content": content,
                 "message_id": message.get("message_id"),
+                "model": message.get("model"),
                 "uuid": message.get("uuid") or f"entry-{uuid4().hex}",
                 "timestamp": message.get("timestamp") or utc_now_iso(),
             }

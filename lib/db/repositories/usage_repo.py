@@ -403,15 +403,17 @@ class UsageRepository(BaseRepository):
     async def settle_pending_calls_for_session(self, session_id: str) -> list[InterruptedCallSettlement]:
         """把指定 Agent 会话遗留的 pending 文本调用翻为 cancelled，供会话中断收尾。"""
         rows = (
-            (await self.session.execute(
-                select(ApiCall).where(
-                    ApiCall.session_id == session_id,
-                    ApiCall.status == CallStatus.PENDING,
-                    ApiCall.call_type == "text",
-                    ApiCall.purpose == CallPurpose.SCRIPT_GENERATION,
-                    ApiCall.task_id.is_(None),
+            (
+                await self.session.execute(
+                    select(ApiCall).where(
+                        ApiCall.session_id == session_id,
+                        ApiCall.status == CallStatus.PENDING,
+                        ApiCall.call_type == "text",
+                        ApiCall.purpose == CallPurpose.SCRIPT_GENERATION,
+                        ApiCall.task_id.is_(None),
+                    )
                 )
-            ))
+            )
             .scalars()
             .all()
         )

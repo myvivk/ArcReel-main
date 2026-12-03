@@ -187,9 +187,7 @@ async def unconfirm_shot_grid(
         # 与路由、工作流共用同一个选择器：脚本绑定优先，否则取最新生效的一条。
         # 直接扫最新文件会把历史快照当成当前记录，解除确认就落不到真正挡路的那一条。
         items, id_field, _, _, _ = get_storyboard_items(services.projects.load_script(scope.project_name, value.script))
-        grid = manager.find(
-            script_file=value.script, shot_id=value.shot_id, items=items, id_field=id_field
-        )
+        grid = manager.find(script_file=value.script, shot_id=value.shot_id, items=items, id_field=id_field)
         if grid is None:
             return tool_problem(
                 f"分镜 {value.shot_id} 还没有参考素材记录，没有可取消的确认。",
@@ -318,9 +316,7 @@ async def generate_shot_grids(
             honor_configured=True,
         )
         items, id_field, _, _, _ = get_storyboard_items(loaded.script)
-        confirmed = _confirmed_requested(
-            loaded.project_path, script_file, shot_ids, items=items, id_field=id_field
-        )
+        confirmed = _confirmed_requested(loaded.project_path, script_file, shot_ids, items=items, id_field=id_field)
         if confirmed:
             return tool_problem(
                 "分镜 " + "、".join(confirmed) + " 的参考素材已经确认；重做需要先在分镜详情取消确认，"

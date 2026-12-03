@@ -15,12 +15,22 @@ def supplement_authoring_references(
     candidates: Sequence[ReferencedAsset],
     *,
     prompt_text: str | None = None,
+    project: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """输入阶段按本镜正式名提及补充；输出阶段只按显式引用补充，原引用保留。"""
     result = dict(entry)
     by_name: dict[str, list[ReferencedAsset]] = {}
     for ref in candidates:
         by_name.setdefault(ref.name, []).append(ref)
+        if project is not None and prompt_text is None and ref.owner is None:
+            bucket_key = {"character": "characters", "scene": "scenes", "prop": "props"}.get(ref.asset_type)
+            bucket = project.get(bucket_key, {}) if bucket_key else {}
+            record = bucket.get(ref.name, {}) if isinstance(bucket, Mapping) else {}
+            aliases = record.get("aliases", []) if isinstance(record, Mapping) else []
+            if isinstance(aliases, list):
+                for alias in aliases:
+                    if isinstance(alias, str) and alias.strip() and alias.strip() != ref.name:
+                        by_name.setdefault(alias.strip(), []).append(ref)
     if prompt_text is None:
         text = "\n".join(str(entry.get(field) or "") for field in ("source_text", "scene_description"))
         speakers = [

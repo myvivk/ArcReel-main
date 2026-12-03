@@ -146,7 +146,7 @@ from server.services.admission.video_batch_admission import generation_action_fo
 from server.services.project.episode_id_records import recorded_episode_ids_on
 from server.services.project.narration_settings import NarrationSettingsInput, new_project_narration_fields
 from server.services.project.workflow_planner import WorkflowPlanner
-from server.services.short_drama_generation import build_factory_context, episode_speech_estimate
+from server.services.short_drama_generation import build_factory_messages, episode_speech_estimate
 from server.services.tasks.video_caps import (
     capability_request_facts,
     duration_constraints_payload,
@@ -1123,7 +1123,12 @@ class ShortDramaFactoryGenRequest(BaseModel):
         default=None,
         description="仅正文 episode 使用：本次唯一选定的完整分集规划。传入同会话新规划时不读取磁盘旧规划；省略则沿用已入库规划",
     )
-    system_prompt: str | None = Field(default=None, description="可选的系统提示，约束文风与输出格式")
+    user_requirements: str | None = Field(
+        default=None, description="用户已明确提出的创作与删改要求，忠实传递；优先于项目默认规则和旧规划呈现建议"
+    )
+    system_prompt: str | None = Field(
+        default=None, description="可选的补充文风与格式；服务端装入系统消息，但不覆盖共用创作契约与用户明确要求"
+    )
     artifact: str | None = Field(
         default=None, description="工件类型标签（如 episode_plan / episode_NN），仅用于记账与回显"
     )
@@ -1158,14 +1163,16 @@ async def generate_short_drama_factory(
         (name for name in ("character_bible", "series_outline", "episode_plan", "ledger", "report") if name in tag),
         "episode",
     )
-    context, context_evidence = await asyncio.to_thread(
-        build_factory_context,
+    context, writing_system, context_evidence = await asyncio.to_thread(
+        build_factory_messages,
         _services.projects.get_project_path(scope.project_name),
         episode,
         value.stage,
         kind,
         value.prompt,
         episode_plan_text=value.episode_plan_text,
+        style_notes=value.system_prompt,
+        user_requirements=value.user_requirements,
     )
     try:
         generator = await TextGenerator.create(
@@ -1176,7 +1183,7 @@ async def generate_short_drama_factory(
         result = await generator.generate(
             TextBackendRequest(
                 prompt=context,
-                system_prompt=value.system_prompt,
+                system_prompt=writing_system,
                 # 工厂工件是长文本（整集规划/正文）：一律走后端默认上限，不采用调用方给的上限，
                 # 否则一次几千字的规划会在 8000/12000 这类小上限处被截断、整篇作废。
                 max_output_tokens=None,

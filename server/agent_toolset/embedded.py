@@ -17,6 +17,7 @@ from claude_agent_sdk import McpSdkServerConfig
 from mcp import types
 from mcp.server import Server
 
+from lib.infra.run_trace import observe_calls, trace_call
 from server.agent_toolset.declaration import (
     AgentToolDeclaration,
     UnscopedToolDeclaration,
@@ -79,11 +80,23 @@ def embedded_server(
 
             register(session_id)
             try:
-                if isinstance(declaration, UnscopedToolDeclaration):
-                    outcome = await invoke_unscoped_declaration(declaration, arguments, caller, services)
-                else:
-                    outcome = await invoke_declaration(declaration, arguments, scope, caller, services)
-                return embedded_result(declaration, outcome)
+
+                async def invoke() -> types.CallToolResult:
+                    async with trace_call("tool", tool_name, arguments, interface="MCP tools/call") as span:
+                        if isinstance(declaration, UnscopedToolDeclaration):
+                            outcome = await invoke_unscoped_declaration(declaration, arguments, caller, services)
+                        else:
+                            outcome = await invoke_declaration(declaration, arguments, scope, caller, services)
+                        result = embedded_result(declaration, outcome)
+                        span["output"] = result.model_dump(mode="json")
+                        if result.isError:
+                            span["status"] = "failed"
+                        return result
+
+                if caller.report_progress is not None:
+                    with observe_calls(caller.report_progress):
+                        return await invoke()
+                return await invoke()
             finally:
                 unregister(session_id, task)
         if isinstance(declaration, UnscopedToolDeclaration):

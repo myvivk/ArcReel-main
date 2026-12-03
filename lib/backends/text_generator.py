@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 
 from lib.backends.providers import CallPurpose, require_provider_pair
@@ -21,6 +21,7 @@ from lib.backends.text_backends.base import (
 from lib.backends.text_backends.factory import create_text_backend_for_task, text_model_output_limit
 from lib.billing.ledger import Ledger
 from lib.db.base import DEFAULT_USER_ID
+from lib.infra.run_trace import trace_call
 
 if TYPE_CHECKING:
     from lib.backends.text_backends.base import TextBackend
@@ -131,13 +132,31 @@ class TextGenerator:
             user_id=self._user_id,
             purpose=self._purpose,
             session_id=session_id,
+            inputs={"system_prompt": request.system_prompt} if request.system_prompt else None,
         ) as call:
             try:
-                result = await self.backend.generate(request)
+                async with trace_call(
+                    "model",
+                    self.backend.model,
+                    {
+                        "prompt": request.prompt,
+                        "system_prompt": request.system_prompt,
+                        "max_output_tokens": request.max_output_tokens,
+                        "response_schema": request.response_schema,
+                        "images": [
+                            {"path": str(image.path) if image.path else None, "url": image.url}
+                            for image in request.images or []
+                        ],
+                    },
+                    provider=self._provider_id,
+                    interface=type(self.backend).__name__ + ".generate",
+                ) as span:
+                    result = await self.backend.generate(request)
+                    span["output"] = asdict(result)
+                    if result.truncated and require_complete:
+                        raise self._truncation(result.provider, result.output_tokens)
             except TextOutputTruncatedError as exc:
                 raise self._truncation(exc.provider, exc.output_tokens) from exc
-            if result.truncated and require_complete:
-                raise self._truncation(result.provider, result.output_tokens)
             call.success(result)
             return result
 

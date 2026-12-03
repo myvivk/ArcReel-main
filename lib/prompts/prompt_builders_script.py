@@ -87,9 +87,7 @@ def render_drama_content_for_prompt_authoring(
         if raw_scene_desc:
             scene_desc = _neutralize_tags(str(raw_scene_desc)).replace("\n", "\n  ")
             if utterances:
-                lines.append(
-                    f"视觉改编（保留原文关键动作、因果顺序与完成状态；合并重复描述，不机械删减为固定动作数）：{scene_desc}"
-                )
+                lines.append(f"原文动作摘要（事实参考，画面取舍按项目skill）：{scene_desc}")
             else:
                 lines.append(f"视觉改编：{scene_desc}")
         if utterances:
@@ -191,8 +189,6 @@ def render_video_model_brief(
             "- 写作语言：image_prompt.scene 的正文用英文书写（目标模型官方要求）；"
             "台词、歌词与画面可见文字保留原语言，台词仍由 utterances 注入。"
         )
-    if guide := str(getattr(spec, "authoring_guide", "") or "").strip():
-        lines.append(f"- {guide}")
     return "\n".join(lines)
 
 

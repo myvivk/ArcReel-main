@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import asdict, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from lib.backends.providers import CallPurpose, require_provider_pair
 from lib.backends.text_backends.base import (
@@ -111,6 +111,7 @@ class TextGenerator:
         *,
         require_complete: bool = False,
         session_id: str | None = None,
+        input_manifest: dict[str, Any] | None = None,
     ) -> TextGenerationResult:
         """生成文本并自动记录用量。
 
@@ -132,7 +133,9 @@ class TextGenerator:
             user_id=self._user_id,
             purpose=self._purpose,
             session_id=session_id,
-            inputs={"system_prompt": request.system_prompt} if request.system_prompt else None,
+            inputs={"system_prompt": request.system_prompt, "input_manifest": input_manifest}
+            if request.system_prompt or input_manifest
+            else None,
         ) as call:
             try:
                 async with trace_call(
@@ -143,12 +146,14 @@ class TextGenerator:
                         "system_prompt": request.system_prompt,
                         "max_output_tokens": request.max_output_tokens,
                         "response_schema": request.response_schema,
+                        "input_manifest": input_manifest,
                         "images": [
                             {"path": str(image.path) if image.path else None, "url": image.url}
                             for image in request.images or []
                         ],
                     },
                     provider=self._provider_id,
+                    ledger_call_id=call.call_id,
                     interface=type(self.backend).__name__ + ".generate",
                 ) as span:
                     result = await self.backend.generate(request)

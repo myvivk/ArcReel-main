@@ -91,6 +91,12 @@ def render_drama_content_for_prompt_authoring(
             else:
                 lines.append(f"视觉改编：{scene_desc}")
         if utterances:
+            lines.append(
+                "声画交接：以下口播时间窗与原文动作共同组成同一事件；"
+                "按原文明确的同期、触发与先后安排画面，不把动作演完再开始口播。"
+                "持续动作和听者回应可贯穿交流，不逐句新增动作；"
+                "相邻原文只用于承接跨段因果，不复制事件或修改口播锚点。"
+            )
             lines.append("口播（逐句编号只用于编写核对，不复制进视觉正文）：")
             for utterance_index, u in enumerate(utterances):
                 if not isinstance(u, dict):

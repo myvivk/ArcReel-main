@@ -3,15 +3,8 @@
 单资产端点（资产详情的「生成描述」）与集页一键链路（登记后补描述再出图）共用这一份，
 两处不得各写一套提示词或写回规则。
 
-来源优先级（D-35，集页视图与侧栏「全部资产」入口**同一口径，不按视图翻转**）：
-
-- **剧本（工厂源稿）**：各集 ``[人物]/[场景]/[道具]`` 标记行——名字后面跟的就是外观，是
-  最贴合、最权威的描述来源；本集剧本里该资产出场的场景与台词用于强化。
-- **故事规划**：人物圣经 / 全剧大纲 / 连续性台账 / 分集规划，补标记行没写到的跨集背景。
-- **题材补全**：项目标题与前提，前两级都没有时才据此泛写。
-
-优先级文案与块序在 :func:`build_ai_fill_prompt` 内固定为「剧本（工厂源稿）> 故事规划 >
-题材补全」；``episode`` 只用于把剧本摘录聚焦到本集，不再参与优先级翻转。
+输入包括源稿标记、场次摘录和系列设定。来源优先级由共享资产描述规范定义；
+episode 仅聚焦本集摘录，不改变来源优先级。
 """
 
 from __future__ import annotations
@@ -24,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from lib.backends.providers import CallPurpose
 from lib.backends.text_backends.base import (
@@ -35,6 +28,7 @@ from lib.backends.text_backends.base import (
     TextTaskType,
 )
 from lib.backends.text_generator import TextGenerator
+from lib.infra.run_trace import trace_call
 from lib.project.asset_types import (
     ALIASES_FIELD,
     ASSET_SPECS,
@@ -43,6 +37,7 @@ from lib.project.asset_types import (
     resolve_asset_key,
 )
 from lib.project.story_plan_docs import collect_story_plan, story_plan_sections
+from lib.prompts.prompt_templates import TemplateError
 from lib.references.reference_catalog import split_derivative_reference
 from lib.script.short_drama_import import parse_short_drama_episode
 from lib.script.short_drama_source import short_drama_source_relative_path
@@ -59,20 +54,25 @@ OTHER_EXCERPT_CHARS = 4000
 FILL_CONCURRENCY = 4
 
 
-class AssetDerivativeFill(BaseModel):
-    """AI 补全时为角色生成的单个外观变体。"""
-
-    name: str
-    description: str = ""
-
-
 class AssetFillResponse(BaseModel):
     """AI 资产字段补全回执；已有 description 不在此流程中改写。"""
 
     description: str = ""
     voice_style: str = ""
     aliases: list[str] = Field(default_factory=list)
-    derivatives: list[AssetDerivativeFill] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+
+
+class _VisualAssetOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    description: str
+    aliases: list[str]
+    missing_information: list[str]
+
+
+class _CharacterAssetOutput(_VisualAssetOutput):
+    voice_style: str
 
 
 def extract_json(text: str) -> Any:
@@ -335,18 +335,15 @@ def build_ai_fill_prompt(asset_type: str, name: str, context: Mapping[str, Any])
             "3) voice_style：该角色的 TTS 音色描述，用一句自然中文写，必须明确性别与年龄段"
             "（如「少年男性」「青年女性」），并覆盖音高、语速、音色质感、情绪与性格；"
             "不要写台词内容。示例：「少年男性，音色清亮偏冷，语速偏快，情绪克制，性格内敛」。\n"
-            "4) derivatives：该角色可能出现的外观变体（如不同服装/年龄/状态），每条含 name 与 description；"
-            "没有合适变体时返回空数组。\n"
         )
     else:
-        scope += "（voice_style、derivatives 不适用，返回空字符串/空数组即可。）\n"
+        scope += "非角色资产不输出 voice_style 字段。\n"
 
     episode_excerpts = context.get("episode_excerpts") or []
     other_excerpts = context.get("other_excerpts") or []
     episode_key = context.get("focus_episode")
 
-    # D-35：块序与优先级文案固定为「剧本（工厂源稿）> 故事规划 > 题材补全」，
-    # 集页视图与侧栏「全部资产」入口同一口径，不按 episode 翻转。
+    # 上下文按来源分块；优先级由共享规范定义，不由块序推断。
     episode_label = f"｜第 {episode_key} 集" if episode_key else ""
     episode_block = _excerpt_block(episode_excerpts) or "（本集剧本中未检索到该资产的直接引用）"
     other_block = _excerpt_block(other_excerpts)
@@ -356,18 +353,18 @@ def build_ai_fill_prompt(asset_type: str, name: str, context: Mapping[str, Any])
         else "（工厂源稿里没有该资产的标记行）\n"
     )
     evidence = (
-        f"【剧本（工厂源稿）{episode_label}｜最高优先级依据】\n"
-        f"（该资产出场的场景与台词；与下面任何内容冲突时以剧本为准）\n{episode_block}\n\n"
+        f"【剧本（工厂源稿）{episode_label}｜本集事实依据】\n"
+        f"（该资产出场的场景与台词；冲突按共享资产描述规范处理）\n{episode_block}\n\n"
         f"{script_block}\n"
         + (f"其他集剧本摘录（同属剧本，补充参考）：\n{other_block}\n\n" if other_block else "")
-        + f"【故事规划｜次要依据】\n"
-        f"（来源：人物圣经 / 全剧大纲 / 连续性台账 / 分集规划；补标记行没写到的跨集背景）\n"
+        + f"【故事规划与正式设定】\n"
+        f"（来源：人物圣经 / 全剧大纲 / 连续性台账 / 分集规划；优先级遵循共享规范）\n"
         f"{story_plan_block or '（无故事规划记载，按剧本与题材补全）'}\n\n"
         f"【题材补全｜兜底】\n"
-        f"（项目标题与前提；前两级都没有记载时才据此泛写，不得编造与剧本冲突的事实）\n"
+        f"（项目标题与前提仅帮助表达；缺少关键事实时报告缺口，不凭题材补造）\n"
         f"项目标题：{context.get('title') or '（未知）'}｜项目前提：{context.get('premise') or '（未知）'}\n\n"
     )
-    priority = "剧本（工厂源稿）> 故事规划 > 题材补全。"
+    priority = "来源优先级严格遵循共享资产描述规范；题材只帮助表达，不补造事实。"
     project_setting = "\n\n".join(str(item) for item in (context.get("project_setting") or []))
     setting_block = (
         "【全剧时代与美术依据｜生成前共同上下文】\n"
@@ -388,7 +385,7 @@ def build_ai_fill_prompt(asset_type: str, name: str, context: Mapping[str, Any])
 
     return (
         "你是短视频创作平台的资产描述补全与优化助手。下面给出一个项目资产的信息与剧本上下文，"
-        "请补全空白字段，并在本次资产准备明确允许优化时改进过短或缺少辨识特征的 description。\n\n"
+        "只补全空白字段，已有字段保持原样。\n\n"
         f"资产类型：{type_label}\n资产名：{name}\n"
         f"项目标题：{context.get('title') or '（未知）'}\n"
         f"项目前提：{context.get('premise') or '（未知）'}\n\n"
@@ -397,9 +394,15 @@ def build_ai_fill_prompt(asset_type: str, name: str, context: Mapping[str, Any])
         f"已有字段（description 可在本次资产准备授权范围内优化；其他已有字段保留，不要重复）：\n{existing_block}\n\n"
         f"优先级：{priority}请补全或优化 description；其他字段只补空白字段，不覆盖已有内容：\n"
         f"{scope}\n"
-        "description 必须具体完整：至少写清主体轮廓和多个可复现的辨识视觉锚点，注明关键细节的位置、颜色/材质/纹理及相互关系；逐项覆盖适用的类型要点。不要用泛化形容词代替外观事实，也不要靠重复同义词扩写。已有来源不足以支持关键特征时，description 只写有据内容，并在 aliases 之外不要发明身份、徽记、疤痕、品牌、道具或布局；通过 description 明确标注需要用户补充的缺失信息。\n"
+        "description 只写资产固定、可复现且有依据的视觉设定；保留主体轮廓、材质、颜色与辨识细节，不编造未知事实，不把持握、露出一角、开合等临时动作状态写成固定外观。\n"
+        "缺失事实和来源冲突只放入 missing_information 数组，不写进 description 或 voice_style；缺口不构成补造事实的授权。共享规范中要求报告缺口的内容通过此字段报告。\n"
+        "每个字段只包含该字段的最终内容，不包含推理、自我纠错、格式说明、占位符或其他字段的 JSON 片段。角色 voice_style 只写一句可直接使用的声音设定；aliases 只列来源中明确的别称。无别称或缺口时返回空数组。\n"
         "只输出一个 JSON 对象，结构如下（不输出任何解释文字）：\n"
-        '{"description": "", "voice_style": "", "aliases": [], "derivatives": [{"name": "", "description": ""}]}'
+        + (
+            '{"description": "", "voice_style": "", "aliases": [], "missing_information": []}'
+            if asset_type == "character"
+            else '{"description": "", "aliases": [], "missing_information": []}'
+        )
     )
 
 
@@ -411,18 +414,23 @@ async def generate_asset_fill(
     generator = await TextGenerator.create(
         TextTaskType.SCRIPT, project_name=project_name, purpose=CallPurpose.SCRIPT_GENERATION
     )
+    schema = _CharacterAssetOutput if asset_type == "character" else _VisualAssetOutput
     raw = await generator.generate(
-        BackendTextGenerationRequest(prompt=prompt, response_schema=AssetFillResponse),
+        BackendTextGenerationRequest(prompt=prompt, response_schema=schema),
         project_name=project_name,
+        input_manifest={
+            "operation": "asset_description",
+            "asset_type": asset_type,
+            "asset_name": name,
+            "episode": context.get("focus_episode"),
+        },
     )
-    return AssetFillResponse.model_validate(extract_json(raw.text))
+    parsed = schema.model_validate(extract_json(raw.text))
+    return AssetFillResponse.model_validate(parsed.model_dump())
 
 
 def apply_asset_fill(entry: dict[str, Any], asset_type: str, name: str, fill: AssetFillResponse) -> list[str]:
     """只填空 description 和其他空字段，不覆盖已有项目描述。"""
-    spec = ASSET_SPECS.get(asset_type)
-    supports_derivatives = bool(spec.supports_derivatives) if spec else False
-    sheet_field = spec.sheet_field if spec else ""
     filled: list[str] = []
     if not str(entry.get("description") or "").strip() and fill.description.strip():
         entry["description"] = fill.description.strip()
@@ -434,17 +442,6 @@ def apply_asset_fill(entry: dict[str, Any], asset_type: str, name: str, fill: As
         entry[ALIASES_FIELD] = []
         record_asset_aliases(entry, list(fill.aliases), asset_name=name)
         filled.append(ALIASES_FIELD)
-    if asset_type == "character" and supports_derivatives:
-        table = entry.get(DERIVATIVES_FIELD) or {}
-        if not table and fill.derivatives:
-            for derivative in fill.derivatives:
-                dname = (derivative.name or "").strip()
-                if not dname:
-                    continue
-                dkey = resolve_asset_key(table, dname) or dname
-                table[dkey] = {"description": derivative.description or "", sheet_field: ""}
-            entry[DERIVATIVES_FIELD] = table
-            filled.append(DERIVATIVES_FIELD)
     return filled
 
 
@@ -483,14 +480,44 @@ async def fill_assets(
     if not targets:
         return {}, []
     semaphore = asyncio.Semaphore(FILL_CONCURRENCY)
+    stages: dict[tuple[str, str], str] = {}
+    completed = 0
 
     async def _one(asset_type: str, name: str) -> tuple[tuple[str, str], AssetFillResponse]:
+        nonlocal completed
+        async with trace_call(
+            "tool",
+            f"prepare_asset_description/{asset_type}/{name}",
+            {"asset_type": asset_type, "name": name},
+            interface="Asset preparation",
+            total=len(targets),
+            completed=completed,
+            concurrency=FILL_CONCURRENCY,
+        ) as span:
+            try:
+                result = await _prepare(asset_type, name)
+                span["output"] = {
+                    "description_ready": bool(result[1].description.strip()),
+                    "missing_information": result[1].missing_information,
+                }
+                if not result[1].description.strip():
+                    span["status"] = "failed"
+                    span["error"] = "empty_description"
+                return result
+            finally:
+                completed += 1
+                span["completed"] = completed
+                span["stage"] = stages.get((asset_type, name), "context")
+
+    async def _prepare(asset_type: str, name: str) -> tuple[tuple[str, str], AssetFillResponse]:
+        stages[asset_type, name] = "context"
         spec = ASSET_SPECS[asset_type]
         bucket = (project.get(spec.bucket_key) or {}).get(name) or {}
         context = await asyncio.to_thread(
             collect_asset_context, project_dir, project, asset_type, name, bucket, episode=episode
         )
         async with semaphore:
+            stages[asset_type, name] = "description_generation"
             fill = await generate_asset_fill(project_name, asset_type, name, context)
         return (asset_type, name), fill
 
@@ -499,9 +526,29 @@ async def fill_assets(
     failed: list[dict[str, str]] = []
     for target, result in zip(targets, results, strict=True):
         if isinstance(result, BaseException):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
             reason = "truncated" if isinstance(result, TextOutputTruncatedError) else "generation_failed"
-            logger.warning("Asset fill failed: project=%s %s/%s reason=%s", project_name, target[0], target[1], reason)
-            failed.append({"asset_type": target[0], "name": target[1], "reason": reason})
+            stage = "prompt_assembly" if isinstance(result, TemplateError) else stages.get(target, "context")
+            logger.warning(
+                "Asset fill failed: project=%s %s/%s stage=%s reason=%s error_type=%s",
+                project_name,
+                target[0],
+                target[1],
+                stage,
+                reason,
+                type(result).__name__,
+                exc_info=(type(result), result, result.__traceback__),
+            )
+            failed.append(
+                {
+                    "asset_type": target[0],
+                    "name": target[1],
+                    "reason": reason,
+                    "stage": stage,
+                    "error_type": type(result).__name__,
+                }
+            )
             continue
         if not result[1].description.strip():
             failed.append({"asset_type": target[0], "name": target[1], "reason": "empty_description"})
@@ -512,7 +559,6 @@ async def fill_assets(
 
 __all__ = [
     "FILL_CONCURRENCY",
-    "AssetDerivativeFill",
     "AssetFillResponse",
     "apply_asset_fill",
     "assets_without_description",

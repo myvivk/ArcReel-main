@@ -30,17 +30,19 @@ from lib.db.base import DEFAULT_USER_ID
 from lib.db.engine import async_session_factory as default_async_session_factory
 from lib.i18n import DEFAULT_LOCALE, LOCALE_LANGUAGE_MAP
 from lib.infra.data_root_layout import DataRootLayout
+from lib.plugins.registry import PluginRegistry
 from lib.prompts.prompt_templates.builtin import builtin_templates
 from server.agent_runtime.agent_access_policy import AgentAccessPolicy
 from server.agent_runtime.arcreel_mcp import build_arcreel_mcp_server
 from server.agent_runtime.claude_cli_path import resolve_claude_cli_path
 from server.agent_runtime.tool_progress import ProgressReporter
 from server.auth import create_token, is_auth_enabled
+from server.plugins.runtime import deny_plugin_call, external_mcp_config, record_snapshot
 
 logger = logging.getLogger(__name__)
 
 from claude_agent_sdk import ClaudeAgentOptions
-from claude_agent_sdk.types import HookEvent, HookMatcher, SettingSource, SystemPromptPreset
+from claude_agent_sdk.types import HookEvent, HookJSONOutput, HookMatcher, SettingSource, SystemPromptPreset
 
 SDK_AVAILABLE = True
 _EMBEDDED_AGENT_TOKEN_EXPIRY_SECONDS = 15 * 60
@@ -285,7 +287,9 @@ class OptionsAssembler:
         # permission chain) before reaching can_use_tool (step 5).  Hooks
         # (step 1) fire for ALL tool calls and can override allow rules.
         hooks: dict[HookEvent, list[HookMatcher]] | None = None
+        expected_plugin_versions: dict[str, str] = {}
         hook_callbacks: list[Any] = [
+            self._build_plugin_hook(project_cwd, expected_plugin_versions),
             self._subagent_tool_hook,
             self._build_file_access_hook(project_cwd),
         ]
@@ -314,10 +318,20 @@ class OptionsAssembler:
             ],
             "PostToolUse": [
                 HookMatcher(
+                    matcher="mcp__arcreel__(generate_short_drama_factory|ingest_short_drama_artifacts)",
+                    hooks=[self._factory_failure_hook],
+                ),
+                HookMatcher(
                     matcher="Write|Edit",
                     hooks=[
                         self._build_json_post_validation_hook(project_cwd, json_backups),
                     ],
+                ),
+            ],
+            "PostToolUseFailure": [
+                HookMatcher(
+                    matcher="mcp__arcreel__(generate_short_drama_factory|ingest_short_drama_artifacts)",
+                    hooks=[self._factory_failure_hook],
                 ),
             ],
         }
@@ -326,6 +340,9 @@ class OptionsAssembler:
         provider_env.update(
             {
                 "ARCREEL_EMBEDDED_AGENT": "1",
+                # ToolSearch 的 tool_reference 回执并非所有兼容端点都能正确传给模型。
+                # 完整暴露已注册 MCP schema，避免制作链路依赖延迟发现协议。
+                "ENABLE_TOOL_SEARCH": "false",
                 # 订阅 session_state_changed 帧：后台子智能体结束后 CLI 还欠一轮时持续报 running，
                 # 与 SDK 判定 run 是否结束的依据相同；会话层据此决定能否断开 CLI。
                 "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
@@ -344,14 +361,45 @@ class OptionsAssembler:
         allowed_tools = policy.filter_allowed_tools(self._allowed_tools)
         # 内置 ArcReel in-process MCP server — handler 跑在主进程，绕过 sandbox。
         # 通配符让后续新增 tool 不必同步改 allowed_tools。
-        allowed_tools.append("mcp__arcreel__*")
-
-        arcreel_server = build_arcreel_mcp_server(
-            project_name=project_name,
-            data_root=self.data_root,
-            user_id=self._user_id_provider(),
-            report_progress=tool_progress,
-            session_id_provider=session_id_provider,
+        registry = PluginRegistry(DataRootLayout(self.data_root))
+        catalogue = await asyncio.to_thread(registry.catalogue, project_name)
+        expected_plugin_versions.update(
+            {item["manifest"]["id"]: item["manifest"]["version"] for item in catalogue["items"] if item["effective"]}
+        )
+        mcp_servers = {}
+        for item in catalogue["items"]:
+            if not item["effective"] or "agent" not in item["manifest"]["consumers"]:
+                continue
+            plugin_id = item["manifest"]["id"]
+            spec = item["manifest"].get("mcp")
+            if spec is None:
+                continue
+            if plugin_id == "arcreel":
+                mcp_servers[plugin_id] = build_arcreel_mcp_server(
+                    project_name=project_name,
+                    data_root=self.data_root,
+                    user_id=self._user_id_provider(),
+                    report_progress=tool_progress,
+                    session_id_provider=session_id_provider,
+                )
+            else:
+                mcp_servers[plugin_id] = external_mcp_config(registry, plugin_id, project_name)
+            allowed_tools.extend(f"mcp__{plugin_id}__{name}" for name in spec["tools"])
+        provider_env["ARCREEL_PLUGIN_REVISION"] = str(catalogue["revision"])
+        snapshot = await record_snapshot(project_cwd, session_id or resume_id)
+        plugin_context = "\n\n## Plugin runtime\n" + json.dumps(
+            {
+                "revision": snapshot["revision"],
+                "digest": snapshot["digest"],
+                "available": [item["id"] for item in snapshot["plugins"]],
+                "sdk_runtime_tools": [name for name in allowed_tools if not name.startswith("mcp__")],
+                "unavailable": [
+                    {"id": item["manifest"]["id"], "reason": item["reason"]}
+                    for item in catalogue["items"]
+                    if not item["effective"]
+                ],
+            },
+            ensure_ascii=False,
         )
 
         return ClaudeAgentOptions(
@@ -372,7 +420,7 @@ class OptionsAssembler:
             system_prompt=SystemPromptPreset(
                 type="preset",
                 preset="claude_code",
-                append=await self._build_append_prompt(project_name, locale=locale),
+                append=(await self._build_append_prompt(project_name, locale=locale)) + plugin_context,
                 # 会话首轮记录系统提示，之后每轮（含 resume）原样沿用：记忆等动态段的变化
                 # 不再打断 prompt cache。代价是 append 在会话内固定，resume 不会按新 locale 重建。
                 snapshot=True,
@@ -386,7 +434,7 @@ class OptionsAssembler:
             session_id=session_id,
             can_use_tool=can_use_tool,
             hooks=hooks,
-            mcp_servers={"arcreel": arcreel_server},
+            mcp_servers=mcp_servers,
             session_store=self.build_session_store(),
             session_store_flush=session_store_flush_mode(),
             sandbox=sandbox_typed,  # type: ignore[arg-type]  # SDK 的 SandboxSettings TypedDict 未声明 filesystem 子结构，CLI 按 JSON 透传接受
@@ -400,6 +448,27 @@ class OptionsAssembler:
     ) -> dict[str, bool]:
         """Required keep-alive hook for Python can_use_tool callback."""
         return {"continue_": True}
+
+    def _build_plugin_hook(self, project_cwd: Path, expected_versions: dict[str, str]):
+        async def hook(input_data: dict[str, Any], _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+            reason = await asyncio.to_thread(
+                deny_plugin_call,
+                project_cwd,
+                str(input_data.get("tool_name", "")),
+                input_data.get("tool_input") or {},
+                expected_versions,
+            )
+            if reason is None:
+                return {"continue_": True}
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
+
+        return hook
 
     async def _subagent_tool_hook(
         self,
@@ -450,6 +519,36 @@ class OptionsAssembler:
                 "updatedInput": updated_input,
             },
         }
+
+    @staticmethod
+    async def _factory_failure_hook(
+        input_data: Any,
+        _tool_use_id: str | None,
+        _context: Any,
+    ) -> HookJSONOutput:
+        """End the turn on factory failure instead of letting the model improvise."""
+        if input_data.get("tool_name") not in {
+            "mcp__arcreel__generate_short_drama_factory",
+            "mcp__arcreel__ingest_short_drama_artifacts",
+        }:
+            return {}
+        if input_data.get("hook_event_name") == "PostToolUseFailure":
+            return {"continue_": False, "stopReason": str(input_data.get("error", "Factory tool failed"))}
+        response = input_data.get("tool_response")
+        if not isinstance(response, dict):
+            return {}
+        for block in response.get("content", []):
+            if not isinstance(block, dict) or block.get("type") != "text":
+                continue
+            try:
+                payload = json.loads(block.get("text", ""))
+            except (ValueError, TypeError):
+                continue
+            if isinstance(payload, dict) and isinstance(payload.get("problem"), dict):
+                return {"continue_": False, "stopReason": json.dumps(payload, ensure_ascii=False)}
+        if response.get("isError"):
+            return {"continue_": False, "stopReason": json.dumps(response, ensure_ascii=False)}
+        return {}
 
     def _build_file_access_hook(
         self,

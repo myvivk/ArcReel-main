@@ -229,9 +229,8 @@ class PromptTemplates:
         return body, [self._partial_entry(name) for name in self._sources[template_id]]
 
     def read_partial(self, name: str) -> PartialEntry:
-        """按片段名取单个清单条目；只认得被至少一份模版引用的片段。"""
-        if name not in self._partial_sources:
-            raise TemplateError(f"未知片段: {name}")
+        """按片段名读取正文，不依赖其他模版先引用该片段。"""
+        self._read_partial(name)
         return self._partial_entry(name)
 
     def _partial_entry(self, name: str) -> PartialEntry:

@@ -15,6 +15,8 @@ from pathlib import Path
 from lib.agent.agent_profile import agent_profile_dir
 from lib.infra.path_safety import safe_join
 from lib.infra.run_trace import record_skill_load
+from lib.plugins.input_scope import plugin_input_scope
+from lib.plugins.registry import require_skill
 
 MAX_SKILL_CHARS = 200_000
 
@@ -99,21 +101,23 @@ def _read_text(path: Path) -> str:
 
 
 def read_agent_skill(project_dir: Path, skill_id: str, *, seed: bool = True) -> str:
-    spec = resolve_skill(skill_id)
-    path = skill_path(project_dir, spec)
-    try:
-        if not path.is_file():
-            if not seed:
-                raise AgentSkillFileError(f"项目还没有这份 skill：{path}")
-            default = default_skill_path(spec)
-            if not default.is_file():
-                raise AgentSkillFileError(f"项目与内置 profile 都没有这份 skill：{path}")
-            _atomic_write(path, default.read_text(encoding="utf-8-sig"))
-    except AgentSkillFileError:
-        raise
-    except (OSError, UnicodeError) as exc:
-        raise AgentSkillFileError(f"初始化 skill 失败：{path}：{exc}") from exc
-    return _read_text(path)
+    with plugin_input_scope(project_dir):
+        require_skill(project_dir, resolve_skill(skill_id).rel_path.split("/")[2])
+        spec = resolve_skill(skill_id)
+        path = skill_path(project_dir, spec)
+        try:
+            if not path.is_file():
+                if not seed:
+                    raise AgentSkillFileError(f"项目还没有这份 skill：{path}")
+                default = default_skill_path(spec)
+                if not default.is_file():
+                    raise AgentSkillFileError(f"项目与内置 profile 都没有这份 skill：{path}")
+                _atomic_write(path, default.read_text(encoding="utf-8-sig"))
+        except AgentSkillFileError:
+            raise
+        except (OSError, UnicodeError) as exc:
+            raise AgentSkillFileError(f"初始化 skill 失败：{path}：{exc}") from exc
+        return _read_text(path)
 
 
 def read_default_agent_skill(skill_id: str) -> str | None:

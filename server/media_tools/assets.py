@@ -66,6 +66,40 @@ _EPISODE_ID_DESCRIPTION = (
 )
 
 
+class PrepareEpisodeAssetsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    episode_id: int = Field(ge=1, description="仅准备本集显式清单内的资产，不生成图片")
+
+
+async def prepare_episode_assets(
+    request: ToolRequest[PrepareEpisodeAssetsRequest], scope: ProjectScope, caller: CallerContext, services: Services
+) -> ToolOutcome[dict]:
+    from server.services.episode_asset_preparation import prepare_episode_assets as prepare
+
+    try:
+        result = await prepare(scope.project_name, request.value.episode_id, manager=services.projects)
+        _project, plan = await load_asset_sheet_batch_plan(
+            services.projects,
+            services.queue,
+            project_name=scope.project_name,
+            scope=AssetSheetScope(episode_id=request.value.episode_id),
+            user_id=caller.user_id,
+        )
+        result["unregistered"] = [
+            {"asset_type": ref.asset_type, "name": ref.name}
+            for ref in sorted(plan.unregistered_assets, key=lambda ref: (ref.asset_type, ref.name))
+        ]
+        result["ready"] = (
+            result["ready"]
+            and not plan.unregistered_assets
+            and not any(item.state == "blocked" for item in plan.preflight.items)
+        )
+        result["pending_ids"] = plan.target_ids
+        return ToolOutcome(value=result)
+    except Exception as exc:
+        return tool_error("prepare_episode_assets", exc)
+
+
 class ListPendingAssetsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -198,6 +232,10 @@ async def generate_assets(
             ),
             user_id=caller.user_id,
         )
+        if plan.unregistered_assets:
+            return tool_problem(
+                "本集资产关联不完整，请先执行 prepare_episode_assets", code="episode_assets_not_prepared"
+            )
         submitted = await submit_media_generation(
             scope=scope,
             caller=caller,

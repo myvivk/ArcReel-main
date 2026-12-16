@@ -16,6 +16,8 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
+from lib.infra.run_trace import trace_call
+
 logger = logging.getLogger(__name__)
 
 # 基础可重试错误（不依赖任何 SDK）
@@ -156,13 +158,22 @@ async def retry_async[T](
     predicate = retry_if if retry_if is not None else lambda e: _should_retry(e, retryable_errors, non_retryable_errors)
 
     for attempt in range(max_attempts):
+        retry_wait: float | None = None
         try:
-            return await operation()
+            async with trace_call("tool", "retry_attempt", {}, attempt=attempt + 1, max_attempts=max_attempts) as span:
+                try:
+                    return await operation()
+                except Exception as exc:
+                    eligible = attempt < max_attempts - 1 and not isinstance(exc, NonRetryableError) and predicate(exc)
+                    span["will_retry"] = eligible
+                    if eligible:
+                        retry_wait = _compute_wait(attempt, backoff_seconds, jitter=jitter)
+                        span["backoff_seconds"] = retry_wait
+                    raise
         except Exception as exc:
-            is_last = attempt >= max_attempts - 1
-            if is_last or isinstance(exc, NonRetryableError) or not predicate(exc):
+            if retry_wait is None:
                 raise
-            wait_time = _compute_wait(attempt, backoff_seconds, jitter=jitter)
+            wait_time = retry_wait
             logger.warning("API 调用异常: %s - %s", type(exc).__name__, str(exc)[:200])
             logger.warning("重试 %d/%d, %.1f 秒后...", attempt + 1, max_attempts - 1, wait_time)
             await active_clock.sleep(wait_time)

@@ -77,10 +77,10 @@ INGEST_SHORT_DRAMA_ARTIFACTS = ToolDeclaration(
     name="ingest_short_drama_artifacts",
     description=(
         "短剧工厂唯一新交稿入口：将 Markdown 工件按传入相对路径原样写入 source/short_drama。"
-        "每项默认只传 path：服务端读取项目 drafts/short_drama/<path> 中由 Write 暂存的原文，"
+        "内嵌调用每项传生成回执 path 与 draft_revision=output_revision：服务端读取 drafts/short_drama 中原子暂存的原文，"
         "不要把正文或 Base64 抄进工具参数；外部宿主无法共享文件系统时才传 content_base64。"
         "仅校验路径、输入完整性和版本冲突后零改写保存，不生成原生剧本 JSON。"
-        "系列工件缺失时须随首批提交；每集同批必须提交分集规划和正文；机检与合规报告可选。"
+        "人物圣经和大纲缺失时须随首批提交；每集同批必须提交分集规划和正文。第 1 集无台账时可先入库，随后基于已入库正文生成并单独入库正式台账，无需占位台账；后续集仍须台账，已有台账不得为空。机检与合规报告可选。"
         "入库不执行单集、系列机检或合规审核，不要求 PASSED 报告。生成前将规格交给文本模型；生成后直接交付，不自动检查、重写或等待确认。"
         "每集 episodes/episode_NN.md 会同时登记为该集 OWN 源文本（类型记作剧本），使分集页本集正文"
         "与后续独立制作步骤读取工厂正文。集号至少补齐两位。允许路径：character-bible.md、series-outline.md、"

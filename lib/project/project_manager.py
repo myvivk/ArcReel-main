@@ -74,6 +74,7 @@ from lib.infra.json_io import atomic_write_bytes, atomic_write_json, load_json, 
 from lib.infra.path_safety import PathTraversalError, safe_join
 from lib.infra.schema_guards import is_shape
 from lib.infra.validation_messages import ValidationResult, default_translate
+from lib.plugins.registry import PluginRegistry
 from lib.project.asset_rename import (
     AssetDeletionPreview,
     AssetEpisodeReferences,
@@ -531,7 +532,9 @@ class ProjectManager:
         if content_mode is None:
             content_mode = self._resolve_content_mode(project_dir)
         profile_dir = agent_profile_dir()
-        return sync_profile_to_project(profile_dir, project_dir, content_mode)
+        return PluginRegistry(DataRootLayout(self.data_root)).sync_profile(
+            project_dir, lambda: sync_profile_to_project(profile_dir, project_dir, content_mode)
+        )
 
     def force_resync_profile(
         self,
@@ -550,12 +553,16 @@ class ProjectManager:
         if content_mode is None:
             content_mode = self._resolve_content_mode(project_dir)
         profile_dir = agent_profile_dir()
-        return _force_resync_profile(profile_dir, project_dir, content_mode, paths=paths)
+        return PluginRegistry(DataRootLayout(self.data_root)).sync_profile(
+            project_dir, lambda: _force_resync_profile(profile_dir, project_dir, content_mode, paths=paths)
+        )
 
     def get_agent_profile_status(self, project_dir: Path) -> dict[str, object]:
         """Describe project-local Agent Profile customizations for settings UI."""
         content_mode = self._resolve_content_mode(project_dir)
-        return get_profile_status(agent_profile_dir(), project_dir, content_mode)
+        return PluginRegistry(self.layout).sync_profile(
+            project_dir, lambda: get_profile_status(agent_profile_dir(), project_dir, content_mode)
+        )
 
     def _resolve_content_mode(self, project_dir: Path) -> ContentMode:
         """统一提供工厂配置，不改写历史项目的内容模式。

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import logging
+from urllib.parse import urlsplit
 
-from openai import AsyncOpenAI, BadRequestError
+import httpx
+from openai import APIConnectionError, AsyncOpenAI, BadRequestError
+from openai.types.chat import ChatCompletion
 
 from lib.backends.openai_shared import (
     OPENAI_NON_RETRYABLE_ERRORS,
@@ -27,10 +30,12 @@ from lib.backends.text_backends.base import (
 from lib.config.url_utils import is_official_openai_base_url
 from lib.infra.logging_utils import format_kwargs_for_log
 from lib.infra.retry import with_retry_async
+from lib.infra.run_trace import trace_call
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gpt-5.4-mini"
+TEXT_GENERATION_TIMEOUT = httpx.Timeout(connect=10.0, read=900.0, write=30.0, pool=10.0)
 
 
 class OpenAITextBackend:
@@ -45,7 +50,9 @@ class OpenAITextBackend:
         provider_name: str = PROVIDER_OPENAI,
     ):
         # 禁用 SDK 内置重试，由本层 generate() 统一管理重试策略
-        self._client = create_openai_client(api_key=api_key, base_url=base_url, max_retries=0)
+        self._client = create_openai_client(
+            api_key=api_key, base_url=base_url, max_retries=0, timeout=TEXT_GENERATION_TIMEOUT
+        )
         self._model = model or DEFAULT_MODEL
         # 复用 OpenAI 兼容协议的 provider（如 dashscope）须用真实 provider 记账，
         # 否则计费查表会命中 OpenAI 的 USD 费率而非自身定价。
@@ -170,9 +177,43 @@ class OpenAITextBackend:
             }
 
         logger.info("调用 %s 文本 SDK kwargs=%s", self.name, format_kwargs_for_log(kwargs))
+        timeout = httpx.Timeout(self._client.timeout)
         try:
-            response = await self._client.chat.completions.create(**kwargs)
+            async with trace_call(
+                "tool",
+                "text_provider_request",
+                kwargs,
+                provider=self._provider_name,
+                interface="OpenAI chat.completions",
+                endpoint_host=urlsplit(str(self._client.base_url)).hostname,
+                timeout={
+                    "connect": timeout.connect,
+                    "read": timeout.read,
+                    "write": timeout.write,
+                    "pool": timeout.pool,
+                },
+            ) as span:
+                if request.response_schema:
+                    response = await self._client.chat.completions.create(**kwargs)
+                else:
+                    response = await self._generate_streamed_text(kwargs)
+                span["output"] = response.model_dump(mode="json")
         except Exception as exc:
+            causes = []
+            cause: BaseException | None = exc
+            while cause is not None and len(causes) < 8:
+                causes.append(type(cause).__name__)
+                cause = cause.__cause__ or cause.__context__
+            logger.warning(
+                "Text request failed provider=%s model=%s host=%s causes=%s status=%s timeout=%s max_output_tokens=%s",
+                self._provider_name,
+                self._model,
+                urlsplit(str(self._client.base_url)).hostname,
+                causes,
+                getattr(exc, "status_code", None),
+                self._client.timeout,
+                request.max_output_tokens,
+            )
             if request.response_schema and _is_schema_error(exc):
                 logger.warning(
                     "原生 response_format 失败 (%s)，降级到 Instructor 路径",
@@ -210,6 +251,53 @@ class OpenAITextBackend:
             input_tokens=usage.prompt_tokens if usage else None,
             output_tokens=output_tokens,
             truncated=truncated,
+        )
+
+    async def _generate_streamed_text(self, kwargs: dict) -> ChatCompletion:
+        """Collect SSE output without delivering partial responses as success."""
+        stream = await self._client.chat.completions.create(
+            **kwargs, stream=True, stream_options={"include_usage": True}
+        )
+        parts: list[str] = []
+        finish_reason = None
+        usage = None
+        response_id = ""
+        created = 0
+        try:
+            async with stream:
+                async for chunk in stream:
+                    response_id = chunk.id
+                    created = chunk.created
+                    if chunk.usage is not None:
+                        usage = chunk.usage
+                    for choice in chunk.choices:
+                        if choice.index != 0:
+                            continue
+                        if choice.delta.content:
+                            parts.append(choice.delta.content)
+                        if choice.finish_reason is not None:
+                            finish_reason = choice.finish_reason
+        except httpx.TransportError as exc:
+            raise APIConnectionError(
+                message="Text response stream disconnected", request=stream.response.request
+            ) from exc
+        if finish_reason is None:
+            raise APIConnectionError(message="Text stream ended without finish_reason", request=stream.response.request)
+        return ChatCompletion.model_validate(
+            {
+                "id": response_id,
+                "created": created,
+                "model": self._model,
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": finish_reason,
+                        "message": {"role": "assistant", "content": "".join(parts)},
+                    }
+                ],
+                "usage": usage.model_dump() if usage is not None else None,
+            }
         )
 
 

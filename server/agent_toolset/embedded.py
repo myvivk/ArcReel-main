@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterable
 from typing import Any
 
@@ -88,13 +89,20 @@ def embedded_server(
                         else:
                             outcome = await invoke_declaration(declaration, arguments, scope, caller, services)
                         result = embedded_result(declaration, outcome)
+                        if span.get("canonical_id"):
+                            result.content.append(
+                                types.TextContent(
+                                    type="text",
+                                    text=json.dumps({"execution_observation": {"canonical_id": span["canonical_id"]}}),
+                                )
+                            )
                         span["output"] = result.model_dump(mode="json")
                         if result.isError:
                             span["status"] = "failed"
                         return result
 
                 if caller.report_progress is not None:
-                    with observe_calls(caller.report_progress):
+                    with observe_calls(caller.report_progress, trace_id=session_id.replace("-", "")):
                         return await invoke()
                 return await invoke()
             finally:

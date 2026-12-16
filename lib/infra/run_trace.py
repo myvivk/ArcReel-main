@@ -55,6 +55,7 @@ type TraceReporter = Callable[[RunTraceEvent], Awaitable[None]]
 class _Observation:
     report: TraceReporter
     pending: list[dict[str, Any]] = field(default_factory=list)
+    trace_id: str = field(default_factory=lambda: uuid4().hex)
 
 
 _observation: ContextVar[_Observation | None] = ContextVar("run_trace_observation", default=None)
@@ -62,8 +63,8 @@ _parent: ContextVar[str | None] = ContextVar("run_trace_parent", default=None)
 
 
 @contextmanager
-def observe_calls(report: TraceReporter) -> Generator[None]:
-    token = _observation.set(_Observation(report))
+def observe_calls(report: TraceReporter, *, trace_id: str | None = None) -> Generator[None]:
+    token = _observation.set(_Observation(report, trace_id=trace_id or uuid4().hex))
     try:
         yield
     finally:
@@ -108,7 +109,8 @@ def record_skill_load(path: str, text: str) -> None:
 
 @asynccontextmanager
 async def trace_call(kind: str, name: str, inputs: Any, **metadata: Any):
-    if _observation.get() is None:
+    observation = _observation.get()
+    if observation is None:
         yield {}
         return
     await _flush()
@@ -116,6 +118,9 @@ async def trace_call(kind: str, name: str, inputs: Any, **metadata: Any):
     started = perf_counter()
     base = {
         "id": span_id,
+        "span_id": span_id,
+        "canonical_id": span_id,
+        "trace_id": observation.trace_id,
         "parent_id": _parent.get(),
         "kind": kind,
         "name": name,
@@ -125,13 +130,22 @@ async def trace_call(kind: str, name: str, inputs: Any, **metadata: Any):
     }
     await _emit({**base, "status": "running"})
     token = _parent.set(span_id)
-    result: dict[str, Any] = {}
+    result: dict[str, Any] = {"canonical_id": span_id}
     status = "completed"
     try:
         yield result
     except BaseException as exc:
         status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
         result["error"] = f"{type(exc).__name__}: {exc}"
+        result["error_type"] = type(exc).__name__
+        result["http_status"] = getattr(exc, "status_code", None)
+        causes = []
+        cause: BaseException | None = exc
+        while cause is not None and len(causes) < 8:
+            causes.append(type(cause).__name__)
+            cause = cause.__cause__ or cause.__context__
+        result["error"] += " [cause_types=" + " -> ".join(causes) + "]"
+        result["timed_out"] = isinstance(exc, TimeoutError) or any("timeout" in name.lower() for name in causes)
         raise
     finally:
         try:

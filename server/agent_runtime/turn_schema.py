@@ -22,6 +22,7 @@ consistent shape for the frontend.
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 
 
@@ -38,7 +39,12 @@ def _stringify_content(content: Any) -> str:
         parts = []
         for item in content:
             if isinstance(item, dict):
-                parts.append(str(item.get("text") or ""))
+                if "text" in item:
+                    parts.append(str(item.get("text") or ""))
+                else:
+                    # ToolSearch returns tool_reference blocks without a text field.
+                    # Preserve structured receipts instead of displaying empty output.
+                    parts.append(json.dumps(item, ensure_ascii=False))
             else:
                 parts.append(str(item))
         return "\n".join(parts)

@@ -22,8 +22,10 @@ from server.agent_toolset.declaration import (
 from server.media_tools.assets import (
     GenerateAssetsRequest,
     ListPendingAssetsRequest,
+    PrepareEpisodeAssetsRequest,
     generate_assets,
     list_pending_assets,
+    prepare_episode_assets,
 )
 from server.media_tools.context import (
     GenerationToolValue,
@@ -98,6 +100,16 @@ def generation_tool(
     )
 
 
+PREPARE_EPISODE_ASSETS = ToolDeclaration(
+    name="prepare_episode_assets",
+    description="服务端顺序完成本集身份登记与空描述准备，返回 ready、缺口和 pending_ids；不生图、不改源稿、不新增变体。ready 为真后确认图片批次。失败停止，不自行 patch_project 或重试。",
+    request_model=PrepareEpisodeAssetsRequest,
+    migration=BLOCKED,
+    domain_key="asset_preparation",
+    handler=prepare_episode_assets,
+    long_task=True,
+)
+
 LIST_PENDING_ASSETS = ToolDeclaration(
     name="list_pending_assets",
     description=(
@@ -114,7 +126,7 @@ GENERATE_ASSETS = generation_tool(
     name="generate_assets",
     description=(
         "批量生成角色 / 场景 / 道具的资产图（付费生成，图片写入项目）。"
-        "调用前执行 generate-assets skill 的生成前准备；恢复登记、补图和重生都按当前设定整理 description，本工具只生图，不会自动修正描述。"
+        "本集资产先调用 prepare_episode_assets。本工具只消费已登记描述生成图片，不登记、不补描述、不审图、不自动返修。"
         "多个类型的资产纳入同一批次；只补缺图时，已失效但可用的旧图会被复用，不会自动重生。"
         "缺少 description 的资产逐个记为 blocked。"
         "终态结果的 generation_result 按 requested / succeeded / failed / blocked 逐 ID 给出结局，"
@@ -263,6 +275,7 @@ GENERATE_VIDEOS = generation_tool(
 )
 
 MEDIA_GENERATION_TOOLS = (
+    PREPARE_EPISODE_ASSETS,
     LIST_PENDING_ASSETS,
     GENERATE_ASSETS,
     GENERATE_STORYBOARDS,

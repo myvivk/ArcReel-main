@@ -21,6 +21,9 @@ from pydantic import BaseModel, ValidationError
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import core_schema
 
+from lib.i18n import _
+from lib.infra.data_root_layout import DataRootLayout
+from lib.plugins.registry import PluginRegistry, PluginUnavailable
 from server.tool_runtime import (
     CallerContext,
     ProjectScope,
@@ -249,6 +252,11 @@ async def invoke_declaration(
     services: Services,
 ) -> ToolOutcome[Any]:
     """按声明校验请求、执行迁移阻断策略并调用 handler；两宿主共用这一个入口。"""
+    if caller.source in {"embedded", "mcp"}:
+        try:
+            PluginRegistry(DataRootLayout(scope.data_root)).require("arcreel", scope.project_name)
+        except PluginUnavailable:
+            return ToolOutcome(problem=ToolProblem("plugin_unavailable", _("plugin_unavailable", plugin="arcreel")))
     request = _validated_request(declaration.request_model, arguments)
     if isinstance(request, ToolProblem):
         return ToolOutcome(problem=request)
@@ -264,6 +272,11 @@ async def invoke_unscoped_declaration(
     services: Services,
 ) -> ToolOutcome[Any]:
     """按无 scope 声明校验请求并调用 handler；两宿主共用这一个入口。"""
+    if caller.source in {"embedded", "mcp"}:
+        try:
+            PluginRegistry().require("arcreel")
+        except PluginUnavailable:
+            return ToolOutcome(problem=ToolProblem("plugin_unavailable", _("plugin_unavailable", plugin="arcreel")))
     request = _validated_request(declaration.request_model, arguments)
     if isinstance(request, ToolProblem):
         return ToolOutcome(problem=request)

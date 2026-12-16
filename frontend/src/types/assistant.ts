@@ -119,6 +119,23 @@ export interface PendingQuestion {
 
 export interface ExecutionTrace {
   id: string;
+  trace_id?: string;
+  span_id?: string;
+  canonical_id?: string;
+  ledger_call_id?: number;
+  attempt?: number;
+  max_attempts?: number;
+  will_retry?: boolean;
+  backoff_seconds?: number;
+  completed?: number;
+  total?: number;
+  concurrency?: number;
+  stage?: string;
+  error_type?: string;
+  timed_out?: boolean;
+  http_status?: number | null;
+  endpoint_host?: string;
+  timeout?: Record<string, number | null>;
   parent_id?: string | null;
   kind: "tool" | "model" | "skill";
   name: string;

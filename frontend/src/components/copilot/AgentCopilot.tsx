@@ -163,10 +163,11 @@ export function AgentCopilot() {
         <TabsList variant="line" className="mx-3 my-1">
           <TabsTrigger value="chat">{t("dashboard:agent_trace_chat")}</TabsTrigger>
           <TabsTrigger value="trace">{t("dashboard:agent_trace_tab")}</TabsTrigger>
+          <TabsTrigger value="flow">{t("dashboard:agent_flow_tab")}</TabsTrigger>
         </TabsList>
         <TabsContent value={activeTab} className="flex min-h-0 flex-1 flex-col">
-      {activeTab === "trace" && !historyOpen ? (
-        <AgentTrace key={`${currentProjectName}:${currentSessionId ?? "draft"}`} actionsTarget={traceActionsTarget} />
+      {(activeTab === "trace" || activeTab === "flow") && !historyOpen ? (
+        <AgentTrace key={`${currentProjectName}:${currentSessionId ?? "draft"}:${activeTab}`} actionsTarget={traceActionsTarget} flow={activeTab === "flow"} />
       ) : historyOpen ? (
         <SessionHistory onPick={handlePickSession} onDelete={deleteSession} onClose={() => setHistoryOpen(false)} />
       ) : (

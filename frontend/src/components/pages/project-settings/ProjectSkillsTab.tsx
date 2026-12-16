@@ -4,12 +4,13 @@ import { FileText, Images, Sparkles } from "lucide-react";
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
+import { PluginCenter } from "../settings/plugins/PluginCenter";
 import { AgentSkillEditor } from "./AgentSkillEditor";
 import { PromptAuthoringSkillTab } from "./PromptAuthoringSkillTab";
 import { ReferenceMaterialSkills } from "./ReferenceMaterialSkills";
 import { ScriptRewriteSkillTab } from "./ScriptRewriteSkillTab";
 
-type SkillCategory = "script" | "prompt" | "reference";
+type SkillCategory = "plugins" | "script" | "prompt" | "reference";
 
 /**
  * 「技能」分页的分类布局。
@@ -34,6 +35,7 @@ export function ProjectSkillsTab({
   return (
     <Tabs value={category} onValueChange={(next) => setCategory(next as SkillCategory)}>
       <TabsList variant="line" aria-label={t("project_skills_tabs_label")}>
+        <TabsTrigger value="plugins">{t("plugins_title")}</TabsTrigger>
         {hasScript && (
           <TabsTrigger value="script">
             <FileText data-icon="inline-start" aria-hidden />
@@ -49,6 +51,7 @@ export function ProjectSkillsTab({
           {t("project_skill_tab_reference")}
         </TabsTrigger>
       </TabsList>
+      <TabsContent value="plugins" keepMounted className="mt-2"><PluginCenter projectName={projectName} /></TabsContent>
 
       {hasScript && (
         <TabsContent value="script" keepMounted className="mt-2">

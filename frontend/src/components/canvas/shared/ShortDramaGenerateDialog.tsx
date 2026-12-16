@@ -117,7 +117,7 @@ export function buildOriginalShortDramaPrompt(b: OriginalScriptBrief): string {
       "【全剧规划】",
       continuation
         ? `- 全剧规划总集数为 ${total} 集（首写已定，本批不得改动）：据此铺排四幕与付费墙，不要套用默认的 60/80/100 长档结构。`
-        : `- 全剧规划总集数为 ${total} 集：据此重新规划四幕与付费墙位置，不要套用默认的 60/80/100 长档结构。`,
+        : `- 全剧规划总集数为 ${total} 集：仅新建全剧大纲时据此规划四幕与付费墙；已有大纲直接复用，分集规划与正文不得重排系列结构。`,
       `- 本次写作范围：${rangeLabel}。`,
       reachesEnd
         ? "- 本批次写到全剧结尾：最后一集必须收尾闭环、兑现情绪契约，主线不留未收束的悬钩。"
@@ -127,9 +127,10 @@ export function buildOriginalShortDramaPrompt(b: OriginalScriptBrief): string {
   lines.push(
     "",
     "【工厂链路要求（必须遵守，不得阉割）】",
-    "1. 读取 short-drama-factory 技能一次，按目标 episode、artifact_kind、stage=write 与简短任务调用 generate_short_drama_factory。规则、模板与系列资料由服务端自动装配，不逐份读取 references/templates/examples、全部历史或 server/lib 工具源码。仅按回执补读明确缺失的必需项目资料；已有会话原文直接复用。",
-    "2. 机检规格、合规与连续性规则在生成前提供给文本模型，写作时直接落实。正文返回后直接保存，不运行单集或系列机检、不另调合规审核、不自动精修、返修或重新生成，不等待质量确认。用户明确要求审查或修改时才执行。",
-    "3. 每个单元或批次生成完成后立即用唯一交稿入口 ingest_short_drama_artifacts 把Markdown 工件原样写入 source/short_drama/，不得等全剧写完：系列级工件（character-bible.md / series-outline.md / ledger.md）随首批提交并可跨批复用，台账有变化必须提交新版；每集必须同批包含分集规划与集正文；机检和合规报告可选，不为报告增加检查调用，不伪报未执行的检查。先把各工件最终原文用 Write 按相同相对路径暂存到 drafts/short_drama/，交稿工具每项只传相对路径、由服务端读取暂存字节，不要手抄 Base64；不改写内容、不抽取到 story_plan、不登记资产、不调用 generate_episode_script。",
+    "【执行模式】factory_workflow",
+    "1. 读取 short-drama-factory 技能一次，按目标集升序逐集调用 generate_short_drama_factory(artifact_kind=workflow, episode=目标集, stage=write, prompt=执行本集工厂链路)。服务端推进全部制作步骤；Agent 只发起本集执行并报告回执。写作规范、必要资料和唯一规划由服务端装配。",
+    "2. 写作模型按 short-drama-writing、本步格式、共用创作契约及生成前内容与连续性约束，一次完成必要信息、因果、对白、表演和操作结果，不把本步创作留给分镜。正文返回后原样保存，不运行单集或系列机检、不另调合规审核、不自动精修、返修或重新生成，不等待质量确认。用户明确要求审查或修改时才执行。",
+    "3. 服务端依次执行：缺失人物圣经生成与入库、缺失大纲生成与入库、本集规划生成、正文生成、规划与正文同批入库、基于已入库正文生成台账并单独入库。服务端使用唯一 ingest_short_drama_artifacts 入口原样入库、传递路径与版本；Agent 不搬运全文、不接管中间步骤。失败立即报告 stopped_step 与 completed_steps，停止本批后续集，不重试、不改写规则、不寻找替代路径。已有正文保留，独立改稿另按明确授权处理。",
     "4. 禁止把 import_short_drama_script / import_short_drama_series（旧导入会把工厂 Markdown 重写为原生剧本 JSON）或 generate_episode_script（旧视觉提示词生成）作为交付手段；视觉层留待后续独立制作步骤处理。",
     `5. 目标集 ${rangeLabel} 已由前端建好；工件路径用零填充集号（如 episodes/episode_${String(episodes[0]).padStart(2, "0")}.md）。`,
   );
@@ -360,8 +361,6 @@ function ShortDramaGenerateDialog({ request, onClose }: DialogProps) {
         return;
       }
     }
-    // 创建模式：优先复用末尾的空白集，不够再补建；上下文取这批目标集之前的内容，
-    // 保证连写从正确的位置接着写（填第 1 集时上下文为空，等于从头起故事）。
     const reused = createMode ? reusable.slice(0, Number(count)) : [];
     const contextEpisode = createMode
       ? reused[0] ?? Math.max(0, ...ledger.map((entry) => entry.episode)) + 1

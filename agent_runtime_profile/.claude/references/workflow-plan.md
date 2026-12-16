@@ -6,7 +6,7 @@
 
 ## 回合边界
 
-通常 Agent 每回合只执行一个动作。`prepare_episode_assets` 是复合动作例外：先登记资产、补齐或优化描述，再汇总待生成资产图 ID 与数量，并调用 `AskUserQuestion` 让当前会话暂停等待用户明确确认；不得只发普通文本请用户确认后结束回合，也不得把确认前工作派给子智能体。确认前不入队。确认后必须在同一会话继续调用 `generate_assets`，等待批次终态并逐 ID 核对，修复并重试可恢复失败；本批确认的所有资产图片完成后，才刷新计划并结束会话。等待用户答复、批次运行中、仍有待处理结果或可重试失败时不得结束会话。用户回复确认后必须从同一 session_id 继续。
+通常每回合只执行一个动作。资产复合动作由 prepare_episode_assets 服务端完成登记与描述；ready 为真后按 pending_ids 等待用户付费确认，再在同一会话调用 generate_assets。失败报告并停止，普通生成不自动重试、审图或返修；批次终态后刷新计划并结束。
 
 其他动作完成后刷新计划、汇报并结束本轮，不依据刷新后的 `next_action` 自动开始下一个动作。`next_action` 只是建议，不构成自动继续的授权。Web 步骤只导航，付费生成先报 ID 与数量并等用户确认。
 
@@ -32,7 +32,7 @@
 | `none` | 无变更；有 blocker 就展示原因。检查 issues 和完成状态。 |
 | `collect_project_input` | 使用 short-drama-factory 完成内容质量闭环并入库七类工件，或 Web 工件目录导入。 |
 | `create_episode` | Web 分集页新建工厂集账本，再交付工件。 |
-| `prepare_episode_assets` | Agent 用 patch_project 按工厂工件登记角色、场景、道具并写出完整、可辨识的描述；先汇总本集资产图 ID 与数量，用户确认后在同一会话调用 generate_assets，等待并处理整批终态，完成全部图片后才结束会话。 |
+| `prepare_episode_assets` | 调用同名工具准备本集登记与空描述。ready 为真后确认 pending_ids，再调用 generate_assets；失败停止，终态后刷新计划。 |
 | `generate_asset_sheets` | generate_assets 按目标集补齐缺图；先报缺失 ID 与数量，用户确认后入队，并等待整批图片完成后再结束本轮。 |
 | `plan_short_drama_storyboards` | plan_short_drama_storyboards 从规范工厂源稿机械生成分镜结构（不调用模型）：新分镜默认全量；部分重切传 regenerate_scene_ids；全量重切或已有媒体先确认。落盘后 image_prompt 为空、条目待编写，下一步走 generate_episode_script。集页入口改为「交给 Agent」。 |
 | `author_prompts` | generate_episode_script，独立 fields=["image_prompt"]；输入是上一步落盘的分镜结构。 |

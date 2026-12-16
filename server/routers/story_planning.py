@@ -1,6 +1,7 @@
 """短剧工厂系列工件的只读阅读接口。"""
 
 import asyncio
+import json
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
@@ -52,12 +53,23 @@ async def get_story_context(project_name: str, episode: int, pm: Manager) -> dic
             artifact
             for artifact in artifacts
             if artifact.episode is None
-            or (artifact.kind == "episode-plan" and artifact.episode <= episode)
-            or (artifact.kind == "episode" and artifact.episode < episode)
+            or (artifact.kind == "episode-plan" and artifact.episode == episode)
+            or (artifact.kind == "episode" and artifact.episode in {episode - 1, episode})
         ]
-        context = "\n\n".join(
-            f"【工厂已有工件：source/short_drama/{artifact.path}】\n{artifact.content.decode('utf-8')}"
-            for artifact in selected
+        index = {
+            "version": 1,
+            "target_episode": episode,
+            "purpose": "orchestration_artifact_index_only",
+            "artifacts": [
+                {**artifact.as_dict(include_content=False), "path": "source/short_drama/" + artifact.path}
+                for artifact in selected
+            ],
+        }
+        context = (
+            "【工厂工件索引：只表示存在与版本，不包含正文或写作指令】\n"
+            + json.dumps(index, ensure_ascii=False, indent=2)
+            + "\n系列事实、唯一规划与历史正文由生成服务按当前工件装配；"
+            "不要据工件名推断剧情，不复述旧工件作为新任务要求，也不为补全本索引而逐份读取。"
         )
         return {"context": context}
     return {"context": ""}

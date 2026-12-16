@@ -284,8 +284,10 @@ class AgentAccessPolicy:
         if not self.sandbox_enabled:
             return {"enabled": False}
         filesystem: dict[str, Any] = {
-            "denyRead": self._build_sensitive_abs_paths() + self._build_data_root_deny_read_abs_paths(),
-            "denyWrite": self._build_protected_write_abs_paths(project_cwd),
+            "denyRead": self._build_sensitive_abs_paths()
+            + self._build_data_root_deny_read_abs_paths()
+            + [str(project_cwd / ".arcreel")],
+            "denyWrite": [*self._build_protected_write_abs_paths(project_cwd), str(project_cwd / ".arcreel")],
         }
         # 无路径可放行时整键不写：``allowWrite`` 是加法放行，空列表不表达任何意图。
         memory_allow_write = self._build_memory_allow_write_abs_paths(user_id)
@@ -640,6 +642,8 @@ class AgentAccessPolicy:
         大小写，大小写不敏感卷（macOS APFS、Windows NTFS 默认）上 ``<仓库根>/PROJECTS/...`` 与
         数据根是同一目录，按原样比对会落进仓库根放行。
         """
+        if resolved.is_relative_to(project_cwd / ".arcreel"):
+            return False, "Plugin retained files are managed by the host"
         if self._is_user_memory_path(resolved, user_id=user_id):
             return True, None
         if resolved.is_relative_to(project_cwd):

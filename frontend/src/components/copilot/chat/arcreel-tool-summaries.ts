@@ -30,6 +30,7 @@ export const ARCREEL_TOOL_SUMMARIES: Record<string, Summarize> = {
   get_script_plan_content: (i, f) => f.episode(i.episode_id),
   list_project_files: () => "",
   read_project_file: (i, f) => f.path(i.path),
+  prepare_episode_assets: (i, f) => f.episode(i.episode_id),
   list_pending_assets: (i, f) => f.episode(i.episode_id) || f.assetType(i.type),
   generate_assets: (i, f) => f.list(i.names) || f.episode(i.episode_id) || f.assetType(i.type),
   generate_storyboards: (i, f) => f.items(i.segment_ids) || f.script(i.script),

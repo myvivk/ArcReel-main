@@ -15,6 +15,7 @@ export const SETTINGS_SECTIONS = [
   "endpoints",
   "arcreel-agent",
   "agent-memory",
+  "plugins",
   "external-agent",
   "access-tokens",
   "market",

@@ -16,12 +16,24 @@ export function buildTraceMarkdown(snapshot: EntriesResponse, project: string, e
     project, session_id: snapshot.session_id, status: snapshot.status,
     exported_at: exportedAt, snapshot: true, entry_count: snapshot.entries.length,
     call_record_count: nodes.length, draft_rev: snapshot.draft_rev,
-  }), "", "This is a point-in-time snapshot. Missing fields were not recorded. SDK and runtime records represent different observation layers, not separate billable calls.", "", "## Call details", ""];
+    record_counts: {
+      sdk_model_messages: nodes.filter((node) => node.source === "sdk" && node.kind === "model_message").length,
+      runtime_model_spans: nodes.filter((node) => node.source === "runtime" && node.kind === "model").length,
+      sdk_tool_observations: nodes.filter((node) => node.source === "sdk" && node.kind !== "model_message").length,
+      canonical_tool_executions: nodes.filter((node) => node.source === "runtime" && node.kind === "tool" && node.endpoint === "MCP tools/call").length,
+    },
+  }), "", "This is a point-in-time snapshot. Missing fields were not recorded. SDK model_message records are output messages, not provider requests. Record counts are not billable call counts. SDK tool durations use event timestamp differences; runtime spans use local timers. Runtime spans do not necessarily represent individual HTTP attempts. The CLI provider request payload, timing and retry history are not captured here.", "", "## Call details", ""];
   for (const [index, node] of nodes.entries()) {
     lines.push(`### ${index + 1}`, "", fenced({
       id: node.id, parent_id: node.parentId ?? null, name: node.name, kind: node.kind,
+      canonical_id: node.canonicalId ?? null,
+      execution_metadata: node.observation ?? null,
       source: node.source, status: node.status, timestamp: node.timestamp ?? null,
       elapsed_ms: node.elapsedMs ?? null, interface: node.endpoint ?? null,
+      duration_basis: node.durationBasis ?? null,
+      duration_unavailable_reason: node.durationUnavailableReason ?? null,
+      input_unavailable_reason: node.inputUnavailableReason ?? null,
+      sdk_message_id: node.messageId ?? null,
       model: node.model ?? null, provider: node.provider ?? null,
     }), "", "#### Input", "", fenced(node.input), "", "#### Output", "", fenced(node.output),
     "", "#### Error", "", fenced(node.error), "");

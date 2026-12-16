@@ -11,11 +11,13 @@ import math
 import os
 import re
 import stat
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
 
+from openai import APIConnectionError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
@@ -82,6 +84,7 @@ from lib.generation.generation_result import (
     problem_from_task_failure,
 )
 from lib.generation.video_request_facts import VideoRequestFactsError, VideoRequestFactsFailure
+from lib.i18n import _
 from lib.infra.async_thread import run_sync_transaction as _run_sync_transaction
 from lib.infra.content_digest import prefixed, prefixed_canonical_json_digest
 from lib.infra.data_root_layout import DataRootLayout
@@ -853,11 +856,12 @@ class ImportShortDramaArtifactItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     path: str = Field(description="source/short_drama/ 下的七类标准相对路径")
+    draft_revision: str | None = Field(default=None, description="生成回执 output_revision；核对暂存原文版本")
     content_base64: str | None = Field(
         default=None,
         description=(
             "可选：工件原始字节的 Base64 编码。省略时读取项目 drafts/short_drama/<path> 的暂存原文；"
-            "内嵌 Agent 应省略本字段，先把原文用 Write 暂存到同名相对路径。"
+            "内嵌 Agent 应省略本字段，使用生成工具保存的原文与版本。"
         ),
     )
 
@@ -985,11 +989,15 @@ async def ingest_short_drama_artifacts_tool(
         project_dir = services.projects.get_project_path(scope.project_name)
         payload: list[tuple[str, bytes]] = []
         for item in request.value.artifacts:
+            if _caller.source == "embedded" and (item.content_base64 is not None or item.draft_revision is None):
+                raise ShortDramaArtifactError("Embedded factory ingestion requires generated path and draft_revision")
             raw = (
                 decode_artifact_content(None, item.content_base64)
                 if item.content_base64 is not None
                 else read_draft_artifact(project_dir, item.path)
             )
+            if item.draft_revision is not None and hashlib.sha256(raw).hexdigest() != item.draft_revision:
+                raise ShortDramaArtifactError(f"Draft revision changed: {item.path}")
             payload.append((item.path, raw))
         return payload
 
@@ -997,11 +1005,28 @@ async def ingest_short_drama_artifacts_tool(
     try:
         await asyncio.to_thread(services.projects.load_project, scope.project_name)
         payload = await asyncio.to_thread(_load_payload)
+        from server.services.factory_execution import validate_generated_handoff
+
+        expected_revisions = (
+            await asyncio.to_thread(
+                validate_generated_handoff, services.projects.get_project_path(scope.project_name), payload
+            )
+            if _caller.source == "embedded"
+            else None
+        )
         result = await _run_sync_transaction(
             ingest_short_drama_artifacts,
             services.projects,
             scope.project_name,
             payload,
+            expected_revisions=expected_revisions,
+            validate_handoff=(
+                functools.partial(
+                    validate_generated_handoff, services.projects.get_project_path(scope.project_name), payload
+                )
+                if _caller.source == "embedded"
+                else None
+            ),
             diagnostics=diagnostics,
         )
     except FileNotFoundError as exc:
@@ -1014,6 +1039,14 @@ async def ingest_short_drama_artifacts_tool(
             "artifacts": [item.as_dict(include_content=False) for item in result],
             "quality_warnings": diagnostics,
             "quality_blocking": False,
+            "validation": {
+                "executor": "server",
+                "checks": ["request_schema", "artifact_writability", "unique_paths", "package_completeness"],
+                "draft_revision_checked": [
+                    item.path for item in request.value.artifacts if item.draft_revision is not None
+                ],
+                "quality_review_performed": False,
+            },
         }
     )
 
@@ -1108,6 +1141,11 @@ async def plan_short_drama_storyboards(
     return ToolOutcome(value=result.as_dict())
 
 
+_FACTORY_TRANSPORT_FAILURES: dict[tuple[str, str, str, int | None, str], float] = {}
+_FACTORY_RETRY_COOLDOWN_SECONDS = 300
+_FACTORY_ACTIVE_PROJECTS: set[str] = set()
+
+
 class ShortDramaFactoryGenRequest(BaseModel):
     """短剧工厂文本生成请求：把某一类工厂工件的写作交给文本模型。
 
@@ -1123,6 +1161,9 @@ class ShortDramaFactoryGenRequest(BaseModel):
         default=None,
         description="仅正文 episode 使用：本次唯一选定的完整分集规划。传入同会话新规划时不读取磁盘旧规划；省略则沿用已入库规划",
     )
+    episode_plan_revision: str | None = Field(
+        default=None, description="仅正文使用：传本次新规划的 output_revision，服务端读取暂存规划并核对版本，不传全文"
+    )
     user_requirements: str | None = Field(
         default=None, description="用户已明确提出的创作与删改要求，忠实传递；优先于项目默认规则和旧规划呈现建议"
     )
@@ -1133,7 +1174,7 @@ class ShortDramaFactoryGenRequest(BaseModel):
         default=None, description="工件类型标签（如 episode_plan / episode_NN），仅用于记账与回显"
     )
     artifact_kind: (
-        Literal["episode", "episode_plan", "character_bible", "series_outline", "ledger", "report"] | None
+        Literal["workflow", "episode", "episode_plan", "character_bible", "series_outline", "ledger", "report"] | None
     ) = Field(default=None, description="明确的工件类型，服务端据此选择规则和上下文；省略时兼容旧 artifact 标签")
     episode: int | None = Field(
         default=None, ge=1, description="目标集号；正文选择唯一规划，新建规划不继承本集旧规划；读取前集连续性"
@@ -1141,7 +1182,7 @@ class ShortDramaFactoryGenRequest(BaseModel):
     stage: Literal["write", "review", "revise", "compliance"] = Field(
         default="write", description="当前阶段；服务端按阶段加载对应项目参考规则"
     )
-    max_output_tokens: int | None = Field(default=None, description="可选输出上限；缺省按模型登记上限")
+    max_output_tokens: int | None = Field(default=None, ge=1, description="可选输出上限；缺省按模型登记上限")
 
 
 async def generate_short_drama_factory(
@@ -1149,6 +1190,28 @@ async def generate_short_drama_factory(
     scope: ProjectScope,
     _caller: CallerContext,
     _services: Services,
+) -> ToolOutcome[Any]:
+    project_key = str(_services.projects.get_project_path(scope.project_name))
+    if project_key in _FACTORY_ACTIVE_PROJECTS:
+        return ToolOutcome(
+            problem=ToolProblem("factory_busy", "Factory generation is already running for this project")
+        )
+    _FACTORY_ACTIVE_PROJECTS.add(project_key)
+    try:
+        if request.value.artifact_kind == "workflow":
+            return await _run_short_drama_factory(request, scope, _caller, _services)
+        return await _generate_short_drama_factory(request, scope, _caller, _services)
+    finally:
+        _FACTORY_ACTIVE_PROJECTS.discard(project_key)
+
+
+async def _generate_short_drama_factory(
+    request: ToolRequest[ShortDramaFactoryGenRequest],
+    scope: ProjectScope,
+    _caller: CallerContext,
+    _services: Services,
+    *,
+    workflow_step: bool = False,
 ) -> ToolOutcome[Any]:
     """工厂文本生成：写作交文本模型（核心原则①），Agent 不自己写正文。
 
@@ -1163,33 +1226,277 @@ async def generate_short_drama_factory(
         (name for name in ("character_bible", "series_outline", "episode_plan", "ledger", "report") if name in tag),
         "episode",
     )
-    context, writing_system, context_evidence = await asyncio.to_thread(
-        build_factory_messages,
-        _services.projects.get_project_path(scope.project_name),
-        episode,
-        value.stage,
-        kind,
-        value.prompt,
-        episode_plan_text=value.episode_plan_text,
-        style_notes=value.system_prompt,
-        user_requirements=value.user_requirements,
-    )
-    try:
-        generator = await TextGenerator.create(
-            TextTaskType.FACTORY,
-            scope.project_name,
-            purpose=CallPurpose.SCRIPT_GENERATION,
+    failure_key = (scope.project_name, _caller.session_id or _caller.user_id, kind, episode, value.stage)
+    now = time.monotonic()
+    for key, deadline in list(_FACTORY_TRANSPORT_FAILURES.items()):
+        if deadline <= now:
+            del _FACTORY_TRANSPORT_FAILURES[key]
+    if failure_key in _FACTORY_TRANSPORT_FAILURES:
+        return ToolOutcome(
+            problem=ToolProblem(
+                "factory_transport_cooldown",
+                _("factory_transport_cooldown"),
+                params={"retry_after_seconds": math.ceil(_FACTORY_TRANSPORT_FAILURES[failure_key] - now)},
+            )
         )
-        result = await generator.generate(
-            TextBackendRequest(
-                prompt=context,
-                system_prompt=writing_system,
-                # 工厂工件是长文本（整集规划/正文）：一律走后端默认上限，不采用调用方给的上限，
-                # 否则一次几千字的规划会在 8000/12000 这类小上限处被截断、整篇作废。
-                max_output_tokens=None,
-            ),
-            project_name=scope.project_name,
-            require_complete=True,
+    from lib.short_drama_ingest import (
+        ShortDramaArtifactError,
+        read_draft_artifact,
+        validate_artifact_writability,
+    )
+
+    project_dir = _services.projects.get_project_path(scope.project_name)
+    plan_text = value.episode_plan_text
+    if _caller.source == "embedded" and plan_text is not None:
+        return ToolOutcome(
+            problem=ToolProblem(
+                "invalid_request", "Embedded episode writing requires episode_plan_revision, not copied text"
+            )
+        )
+    if value.episode_plan_revision is not None:
+        if kind != "episode" or episode is None or plan_text is not None:
+            return ToolOutcome(
+                problem=ToolProblem(
+                    "invalid_request", "episode_plan_revision requires episode and excludes episode_plan_text"
+                )
+            )
+        try:
+            plan_raw = await asyncio.to_thread(
+                read_draft_artifact, project_dir, f"episode-plan/episode_{episode:02d}.plan.md"
+            )
+            if hashlib.sha256(plan_raw).hexdigest() != value.episode_plan_revision:
+                raise ShortDramaArtifactError("Draft plan revision changed")
+            plan_text = plan_raw.decode("utf-8")
+        except ShortDramaArtifactError as exc:
+            return ToolOutcome(problem=ToolProblem("short_drama_import_refused", str(exc)))
+    if kind in {"episode", "episode_plan", "report"} and episode is None:
+        return ToolOutcome(problem=ToolProblem("invalid_request", "episode is required for this artifact"))
+    task = value.prompt
+    requirements = value.user_requirements
+    task_sources: list[dict[str, Any]] = []
+    if _caller.source == "embedded":
+        from sqlalchemy import select
+
+        from lib.db.models.session_event import AgentSessionEventLogEntry
+
+        if not _caller.session_id:
+            return ToolOutcome(problem=ToolProblem("factory_input_unavailable", "Original task session is unavailable"))
+        async with async_session_factory() as db:
+            rows = (
+                (
+                    await db.execute(
+                        select(AgentSessionEventLogEntry)
+                        .where(
+                            AgentSessionEventLogEntry.session_id == _caller.session_id,
+                            AgentSessionEventLogEntry.user_id == _caller.user_id,
+                            AgentSessionEventLogEntry.entry_type == "user",
+                        )
+                        .order_by(AgentSessionEventLogEntry.seq)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        original_messages = []
+        for row in rows:
+            if row.payload.get("subtype"):
+                continue
+            content = row.payload.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    block.get("text", "")
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+            if not isinstance(content, str) or not content.strip():
+                continue
+            if content.strip() in {"继续", "继续执行", "继续生成"}:
+                continue
+            task_sources.append(
+                {
+                    "session_id": _caller.session_id,
+                    "seq": row.seq,
+                    "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                }
+            )
+            original_messages.append(f"用户原始消息 seq={row.seq}：\n{content}")
+        if not original_messages:
+            return ToolOutcome(problem=ToolProblem("factory_input_unavailable", "Original user task is unavailable"))
+        requirements = "\n\n".join(original_messages)
+        if "【执行模式】factory_workflow" in original_messages[-1] and not workflow_step:
+            return ToolOutcome(
+                problem=ToolProblem("factory_workflow_required", "Use artifact_kind=workflow for this factory task")
+            )
+        if len(requirements) > 48000:
+            return ToolOutcome(
+                problem=ToolProblem(
+                    "factory_input_unavailable",
+                    "Original task exceeds input budget; no automatic summarization performed",
+                )
+            )
+        task = f"Generate artifact_kind={kind}, episode={episode}, stage={value.stage}. Only deliver this artifact."
+        if kind in {"episode_plan", "episode"}:
+            task += " Use the registered series outline; do not redesign series acts or paywalls in this episode task."
+    try:
+        context, writing_system, context_evidence = await asyncio.to_thread(
+            build_factory_messages,
+            _services.projects.get_project_path(scope.project_name),
+            episode,
+            value.stage,
+            kind,
+            task,
+            episode_plan_text=plan_text,
+            style_notes=value.system_prompt,
+            user_requirements=requirements,
+        )
+    except ValueError as exc:
+        return ToolOutcome(problem=ToolProblem("factory_input_unavailable", str(exc)))
+    context_evidence["original_task_sources"] = task_sources
+    context_evidence["task_origin"] = "session_user_messages" if _caller.source == "embedded" else "external_request"
+    from server.services.factory_execution import FactoryReceipt, resume_generation, save_generation, source_revision
+    from server.services.factory_output import ledger_evidence_index, output_instruction, render_output
+
+    structured_instruction, output_schema = output_instruction(kind) if value.stage == "write" else ("", None)
+    writing_system += structured_instruction
+    context_evidence["output_contract"] = {"version": 1, "schema": output_schema, "renderer": "factory_markdown_v1"}
+    if output_schema is not None:
+        context_evidence["messages"]["system"] = {
+            "characters": len(writing_system),
+            "sha256": hashlib.sha256(writing_system.encode("utf-8")).hexdigest(),
+        }
+
+    delivered_body = ""
+    previous_ledger = ""
+    evidence_index: dict[str, str] = {}
+    if kind == "ledger" and output_schema is not None:
+
+        def ledger_inputs() -> tuple[str, str]:
+            body = safe_join(project_dir, "source/short_drama", f"episodes/episode_{episode:02d}.md")
+            ledger_path = safe_join(project_dir, "source/short_drama", "ledger.md")
+            return body.read_text(encoding="utf-8"), ledger_path.read_text(
+                encoding="utf-8"
+            ) if ledger_path.exists() else ""
+
+        delivered_body, previous_ledger = await asyncio.to_thread(ledger_inputs)
+        evidence_index = ledger_evidence_index(delivered_body)
+        evidence_block = json.dumps(evidence_index, ensure_ascii=False)
+        writing_system += "\n\n# 正文证据行索引（完整且权威；只能选择 ID，不得自行抄写或合成引用）\n" + evidence_block
+        context += "\n\n# 正文证据行索引（来源版本见 input_manifest；只能引用这些 ID）\n" + evidence_block
+        context_evidence["ledger_evidence_index"] = {
+            "source": f"source/short_drama/episodes/episode_{episode:02d}.md",
+            "source_revision": hashlib.sha256(delivered_body.encode("utf-8")).hexdigest(),
+            "lines": len(evidence_index),
+            "ids_sha256": hashlib.sha256(evidence_block.encode("utf-8")).hexdigest(),
+        }
+        context_evidence["messages"]["system"] = {
+            "characters": len(writing_system),
+            "sha256": hashlib.sha256(writing_system.encode("utf-8")).hexdigest(),
+        }
+        context_evidence["messages"]["user"] = {
+            "characters": len(context),
+            "sha256": hashlib.sha256(context.encode("utf-8")).hexdigest(),
+        }
+
+    input_revision = hashlib.sha256(
+        json.dumps(
+            [context, writing_system, value.max_output_tokens, _caller.session_id, _caller.user_id], ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    try:
+        resumed = await asyncio.to_thread(resume_generation, project_dir, input_revision)
+    except ShortDramaArtifactError as exc:
+        return ToolOutcome(problem=ToolProblem("short_drama_import_refused", str(exc)))
+    if resumed is not None:
+        return ToolOutcome(value=resumed)
+    path = {
+        "character_bible": "character-bible.md",
+        "series_outline": "series-outline.md",
+        "ledger": "ledger.md",
+        "episode_plan": f"episode-plan/episode_{episode:02d}.plan.md" if episode else "",
+        "episode": f"episodes/episode_{episode:02d}.md" if episode else "",
+        "report": f"compliance/episode_{episode:02d}.compliance.md"
+        if value.stage == "compliance" and episode
+        else (f"reports/episode_{episode:02d}.machine.md" if episode else ""),
+    }[kind]
+    previous_revision = await asyncio.to_thread(source_revision, project_dir, path)
+    dependencies = {
+        source["path"]: source.get("file_sha256", source.get("sha256"))
+        for source in context_evidence.get("sources", [])
+        if source.get("path", "").startswith(("source/", ".claude/"))
+        and source.get("file_sha256", source.get("sha256"))
+    }
+    from server.services.factory_supplement import (
+        RecoveryRecord,
+        load_recovery,
+        merge_supplement,
+        normalize_response,
+        plan_supplement,
+        save_recovery,
+        supplement_instruction,
+    )
+
+    recovery = None
+    if output_schema is not None:
+        try:
+            recovery = await asyncio.to_thread(load_recovery, project_dir, input_revision)
+        except (OSError, ValueError) as exc:
+            return ToolOutcome(problem=ToolProblem("factory_output_invalid", str(exc)))
+        if recovery is not None:
+            if recovery.dependencies != dependencies or recovery.source_revision != previous_revision:
+                return ToolOutcome(
+                    problem=ToolProblem("factory_output_invalid", "Recovery inputs or destination changed")
+                )
+            if recovery.state in {"failed", "attempted"}:
+                return ToolOutcome(
+                    problem=ToolProblem(
+                        "factory_output_invalid",
+                        recovery.detail or "The single structural supplement was already attempted; no automatic retry",
+                        params={
+                            "structural_supplement_attempts": recovery.attempts,
+                            "recovery_revision": input_revision,
+                        },
+                    )
+                )
+    generator = None
+    try:
+        if recovery is not None:
+            result = recovery.response()
+        else:
+            generator = await TextGenerator.create(
+                TextTaskType.FACTORY,
+                scope.project_name,
+                purpose=CallPurpose.SCRIPT_GENERATION,
+            )
+            result = await generator.generate(
+                TextBackendRequest(
+                    prompt=context,
+                    system_prompt=writing_system,
+                    max_output_tokens=value.max_output_tokens,
+                ),
+                project_name=scope.project_name,
+                session_id=_caller.session_id,
+                input_manifest=context_evidence,
+                require_complete=True,
+            )
+    except APIConnectionError as exc:
+        _FACTORY_TRANSPORT_FAILURES[failure_key] = time.monotonic() + _FACTORY_RETRY_COOLDOWN_SECONDS
+        causes = []
+        cause: BaseException | None = exc
+        while cause is not None and len(causes) < 8:
+            causes.append(type(cause).__name__)
+            cause = cause.__cause__ or cause.__context__
+        return ToolOutcome(
+            problem=ToolProblem(
+                "factory_transport_failed",
+                _("factory_transport_failed"),
+                params={
+                    "cause_types": causes,
+                    "retry_after_seconds": _FACTORY_RETRY_COOLDOWN_SECONDS,
+                    "cooldown_scope": "application_duplicate_request_guard",
+                    "provider_recovery_time_known": False,
+                    "cause_chain_is_attempt_count": False,
+                },
+            )
         )
     except TextOutputTruncatedError as exc:
         return ToolOutcome(
@@ -1199,25 +1506,289 @@ async def generate_short_drama_factory(
                 "请缩小单批体量或调高文本模型输出上限后重试。",
             )
         )
-    return ToolOutcome(
-        value={
-            "text": result.text,
-            "model": result.model,
-            "provider": result.provider,
-            "truncated": result.truncated,
-            "artifact": value.artifact,
-            "context_evidence": context_evidence,
-            "output_revision": hashlib.sha256(result.text.encode("utf-8")).hexdigest(),
-            **(
-                {
-                    "speech_estimate": episode_speech_estimate(
-                        result.text, _services.projects.get_project_path(scope.project_name)
+    raw = result.text.encode("utf-8")
+    if output_schema is not None:
+        try:
+            if recovery is None:
+                recovery = RecoveryRecord(
+                    primary_text=result.text,
+                    provider=result.provider,
+                    model=result.model,
+                    input_tokens=result.input_tokens,
+                    output_tokens=result.output_tokens,
+                    source_revision=previous_revision,
+                    dependencies=dependencies,
+                )
+                await _run_sync_transaction(save_recovery, project_dir, input_revision, recovery)
+            structured_text = normalize_response(result.text)
+            patch_plan = plan_supplement(kind, structured_text, evidence_ids=set(evidence_index))
+            if patch_plan is not None:
+                if recovery.attempts != 0:
+                    raise ValueError("Structural supplement limit exhausted")
+                recovery.state = "attempted"
+                recovery.attempts = 1
+                await _run_sync_transaction(save_recovery, project_dir, input_revision, recovery)
+                supplement_system = supplement_instruction(patch_plan)
+                supplement_prompt = (
+                    context
+                    + "\n\n# 原始写作要求（内容约束保留，完整工件输出格式由补交协议替代）\n"
+                    + writing_system
+                    + "\n\n# 原始用户内容要求（不改变补交字段范围）\n"
+                    + (requirements or "")
+                    + "\n\n# 原始结构对象（保留全部有效字段）\n"
+                    + json.dumps(patch_plan.document, ensure_ascii=False)
+                )
+                if generator is None:
+                    generator = await TextGenerator.create(
+                        TextTaskType.FACTORY, scope.project_name, purpose=CallPurpose.SCRIPT_GENERATION
                     )
-                }
-                if kind == "episode"
-                else {}
+                supplement = await generator.generate(
+                    TextBackendRequest(
+                        prompt=supplement_prompt,
+                        system_prompt=supplement_system,
+                        max_output_tokens=value.max_output_tokens,
+                    ),
+                    project_name=scope.project_name,
+                    session_id=_caller.session_id,
+                    input_manifest={
+                        "purpose": "structural_supplement",
+                        "attempt": 1,
+                        "primary_input_revision": input_revision,
+                        "allowed_paths": [list(path) for path in patch_plan.targets],
+                        "schema": patch_plan.patch_model.model_json_schema(),
+                    },
+                    require_complete=True,
+                )
+                recovery.supplement_text = supplement.text
+                recovery.supplement_provider = supplement.provider
+                recovery.supplement_model = supplement.model
+                await _run_sync_transaction(save_recovery, project_dir, input_revision, recovery)
+                recovery.merged_text = merge_supplement(patch_plan, supplement.text)
+                structured_text = recovery.merged_text
+            rendered = render_output(
+                kind,
+                structured_text,
+                delivered_body=delivered_body,
+                previous_ledger=previous_ledger,
+                evidence_index=evidence_index,
+            )
+            raw = rendered.encode("utf-8")
+            recovery.merged_text = structured_text
+            recovery.state = "complete"
+            await _run_sync_transaction(save_recovery, project_dir, input_revision, recovery)
+            context_evidence["structural_recovery"] = {
+                "attempts": recovery.attempts,
+                "recovery_revision": input_revision,
+                "primary_output_sha256": hashlib.sha256(recovery.primary_text.encode("utf-8")).hexdigest(),
+                "content_revision_performed": False,
+            }
+        except (ValueError, APIConnectionError, TextOutputTruncatedError) as exc:
+            if recovery is not None:
+                recovery.state = "failed"
+                recovery.detail = str(exc)
+                await _run_sync_transaction(save_recovery, project_dir, input_revision, recovery)
+            return ToolOutcome(
+                problem=ToolProblem(
+                    "factory_output_invalid",
+                    str(exc),
+                    params={
+                        "structural_supplement_attempts": recovery.attempts if recovery is not None else 0,
+                        "recovery_revision": input_revision,
+                    },
+                )
+            )
+    try:
+        checks = await asyncio.to_thread(validate_artifact_writability, path, raw)
+    except ShortDramaArtifactError as exc:
+        return ToolOutcome(problem=ToolProblem("short_drama_import_refused", str(exc)))
+    result_value = {
+        "path": path,
+        "draft_path": "drafts/short_drama/" + path,
+        "validation": {"executor": "server", "checks": checks, "quality_review_performed": False},
+        "model": result.model,
+        "provider": result.provider,
+        "truncated": result.truncated,
+        "artifact": value.artifact,
+        "context_evidence": context_evidence,
+        "output_revision": hashlib.sha256(raw).hexdigest(),
+        "next_action": (
+            {
+                "tool": "generate_short_drama_factory",
+                "artifact_kind": "episode",
+                "episode": episode,
+                "episode_plan_revision": hashlib.sha256(raw).hexdigest(),
+            }
+            if kind == "episode_plan" and value.stage == "write"
+            else {
+                "tool": "ingest_short_drama_artifacts",
+                "paths": [f"episode-plan/episode_{episode:02d}.plan.md", path] if kind == "episode" else [path],
+                "use_each_artifact_output_revision": True,
+            }
+        ),
+        **(
+            {
+                "speech_estimate": episode_speech_estimate(
+                    raw.decode("utf-8"), _services.projects.get_project_path(scope.project_name)
+                )
+            }
+            if kind == "episode"
+            else {}
+        ),
+    }
+    selected_plan_revision = None
+    if kind == "episode":
+        if plan_text is not None:
+            selected_plan_revision = hashlib.sha256(plan_text.encode("utf-8")).hexdigest()
+        else:
+            selected_plan_revision = (context_evidence.get("plan_selection") or {}).get("file_sha256")
+    try:
+        await _run_sync_transaction(
+            save_generation,
+            project_dir,
+            raw,
+            FactoryReceipt(
+                input_revision=input_revision,
+                path=path,
+                output_revision=hashlib.sha256(raw).hexdigest(),
+                plan_revision=selected_plan_revision,
+                source_revision=previous_revision,
+                dependencies=dependencies,
+                result=result_value,
             ),
-        }
+        )
+    except ShortDramaArtifactError as exc:
+        return ToolOutcome(problem=ToolProblem("short_drama_import_refused", str(exc)))
+    return ToolOutcome(value=result_value)
+
+
+async def _run_short_drama_factory(
+    request: ToolRequest[ShortDramaFactoryGenRequest],
+    scope: ProjectScope,
+    caller: CallerContext,
+    services: Services,
+) -> ToolOutcome[Any]:
+    """Advance the established factory sequence without model-directed orchestration."""
+    from lib.infra.run_trace import trace_call
+    from lib.short_drama_ingest import validate_artifact_writability
+    from server.services.factory_execution import load_receipt, source_revision
+
+    value = request.value
+    if value.episode is None or value.stage != "write":
+        return ToolOutcome(problem=ToolProblem("invalid_request", "workflow requires episode and stage=write"))
+    if value.episode_plan_text is not None or value.episode_plan_revision is not None:
+        return ToolOutcome(problem=ToolProblem("invalid_request", "workflow selects and passes its own sole plan"))
+    episode = value.episode
+    project_dir = services.projects.get_project_path(scope.project_name)
+    completed: list[dict[str, Any]] = []
+
+    def stored_revision(path: str) -> str | None:
+        revision = source_revision(project_dir, path)
+        if revision is not None:
+            validate_artifact_writability(path, safe_join(project_dir, "source/short_drama", path).read_bytes())
+        return revision
+
+    def delivered(outcome: ToolOutcome[Any]) -> dict[str, Any]:
+        assert outcome.problem is None
+        assert outcome.value is not None
+        return outcome.value
+
+    def stopped(step: str, outcome: ToolOutcome[Any]) -> ToolOutcome[Any]:
+        assert outcome.problem is not None
+        return ToolOutcome(
+            problem=replace(
+                outcome.problem,
+                params={**(outcome.problem.params or {}), "stopped_step": step, "completed_steps": completed},
+            )
+        )
+
+    async def generate(kind: str, plan_revision: str | None = None) -> ToolOutcome[Any]:
+        step_value = ShortDramaFactoryGenRequest.model_validate(
+            {
+                **value.model_dump(),
+                "artifact_kind": kind,
+                "artifact": kind,
+                "episode_plan_revision": plan_revision,
+            }
+        )
+        async with trace_call(
+            "tool", "generate_short_drama_factory", step_value.model_dump(), interface="Factory workflow"
+        ) as span:
+            outcome = await _generate_short_drama_factory(
+                ToolRequest(step_value), scope, caller, services, workflow_step=True
+            )
+            span["output"] = outcome.value if outcome.problem is None else outcome.problem.model_dump()
+            if outcome.problem is not None:
+                span["status"] = "failed"
+        if outcome.problem is None:
+            completed.append(
+                {"step": kind, "path": delivered(outcome)["path"], "revision": delivered(outcome)["output_revision"]}
+            )
+        return outcome
+
+    async def ingest(receipts: list[dict[str, Any]]) -> ToolOutcome[Any]:
+        ingest_value = IngestShortDramaArtifactsRequest(
+            artifacts=[
+                ImportShortDramaArtifactItem(path=item["path"], draft_revision=item["output_revision"])
+                for item in receipts
+            ]
+        )
+        async with trace_call(
+            "tool", "ingest_short_drama_artifacts", ingest_value.model_dump(), interface="Factory workflow"
+        ) as span:
+            outcome = await ingest_short_drama_artifacts_tool(ToolRequest(ingest_value), scope, caller, services)
+            span["output"] = outcome.value if outcome.problem is None else outcome.problem.model_dump()
+            if outcome.problem is not None:
+                span["status"] = "failed"
+        if outcome.problem is None:
+            completed.append({"step": "ingest", "artifacts": delivered(outcome)["artifacts"]})
+        return outcome
+
+    for kind, path in (("character_bible", "character-bible.md"), ("series_outline", "series-outline.md")):
+        if await asyncio.to_thread(stored_revision, path) is not None:
+            completed.append({"step": kind, "path": path, "reused_stored": True})
+            continue
+        generated = await generate(kind)
+        if generated.problem is not None:
+            return stopped(kind, generated)
+        registered = await ingest([delivered(generated)])
+        if registered.problem is not None:
+            return stopped("ingest_" + kind, registered)
+    body_path = f"episodes/episode_{episode:02d}.md"
+    body_revision = await asyncio.to_thread(stored_revision, body_path)
+    if body_revision is None:
+        plan = await generate("episode_plan")
+        if plan.problem is not None:
+            return stopped("episode_plan", plan)
+        body = await generate("episode", delivered(plan)["output_revision"])
+        if body.problem is not None:
+            return stopped("episode", body)
+        registered = await ingest([delivered(plan), delivered(body)])
+        if registered.problem is not None:
+            return stopped("ingest_episode", registered)
+        body_revision = delivered(body)["output_revision"]
+    else:
+        if await asyncio.to_thread(stored_revision, f"episode-plan/episode_{episode:02d}.plan.md") is None:
+            return ToolOutcome(
+                problem=ToolProblem("factory_input_unavailable", "Stored episode has no registered plan")
+            )
+        completed.append({"step": "episode", "path": body_path, "revision": body_revision, "reused_stored": True})
+    ledger_revision = await asyncio.to_thread(stored_revision, "ledger.md")
+    ledger_receipt = await asyncio.to_thread(load_receipt, project_dir, ledger_revision) if ledger_revision else None
+    if (
+        ledger_receipt is None
+        or ledger_receipt.path != "ledger.md"
+        or ledger_receipt.dependencies.get("source/short_drama/" + body_path) != body_revision
+    ):
+        ledger = await generate("ledger")
+        if ledger.problem is not None:
+            return stopped("ledger", ledger)
+        registered = await ingest([delivered(ledger)])
+        if registered.problem is not None:
+            return stopped("ingest_ledger", registered)
+    else:
+        completed.append({"step": "ledger", "path": "ledger.md", "revision": ledger_revision, "reused_stored": True})
+    return ToolOutcome(
+        value={"status": "completed", "episode": episode, "steps": completed, "quality_review_performed": False}
     )
 
 

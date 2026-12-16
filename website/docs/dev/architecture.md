@@ -556,3 +556,11 @@ ArcReel 在支持的环境中使用 `bwrap` 等机制限制这些能力。Docker
 - [部署与运维](../ops/deployment.md)
 - [贡献指南](./contributing.md)
 - [ADR 目录](https://github.com/ArcReel/ArcReel/tree/main/docs/adr)
+
+## 20. 插件装配 {#plugin-runtime}
+
+`lib/plugins` 管理版本化的技能和 MCP 清单、依赖、启停与项目投影；`server/plugins` 负责 Claude Agent SDK 参数转换和 MCP 连接。插件登记是全局状态与项目覆盖的唯一来源，模型仍由现有供应商配置解析。
+
+内嵌 Agent 与代码编排共用插件解析。Agent 使用按需技能加载和 MCP 工具；确定性编排显式读取清单声明的输入或调用 MCP，继续遵守各制作步骤的读写契约。已停用能力在实际调用入口被拒绝，常驻会话在空闲后的下一次请求自动按最新修订重连。
+
+技能源与项目定制继续分开：内置源位于 `agent_runtime_profile/`，导入版本位于数据根 `plugins/packages/`，运行时技能位于项目 `.claude/skills/`。项目 `.arcreel/` 保留停用技能和导入文件摘要，不作为 Agent 可读写输入。版本和实际文件摘要随连接装配记录，既有工具、技能与模型执行记录沿用原有会话事件链路。

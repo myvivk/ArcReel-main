@@ -25,11 +25,8 @@ Read 只补充已选动作需要的内容，不按文件存在性或聊天记忆
 
 ## 本集资产与机械分镜
 
-资产准备先执行 `generate-assets` 主 skill 的“所有生成入口的前置准备”；恢复缺失登记及直接补图同样执行，不能用历史 prompt 代替本次依据整理。资产删除后重新准备按当前来源编写描述；保留历史文件不等于要求恢复旧设计，只有用户明确要求恢复时才走历史恢复。美术细节读取其 `references/art-direction.md`，核对源稿冲突、遗漏对象、美术补充与剧情状态。保留已确认资产，不因规则升级追溯返修旧产物。
+资产准备执行 generate-assets skill 的“本集资产准备”：调用 prepare_episode_assets，由服务端完成登记与描述准备；ready 为真后汇总 pending_ids 等待付费确认，再调用 generate_assets。缺口或失败报告后停止，不由 Agent 手写登记、补描述或决定重试。保留现有资产和媒体，不接管分镜。
 
-`prepare_episode_assets` 先执行 `generate-assets` 的“核对本集关联”：用 `list_pending_assets({"episode_id": N})` 对照完整已关联清单和未关联名称，缺图为空不代表关联完整；登记后复查，缺口未解决时明确报告，保留已有内容。
-
-`prepare_episode_assets` 是同一会话内的复合步骤：Agent 读取工厂源稿/人物圣经，用 `patch_project` 只登记显式 `[人物]` / `[场景]` / `[道具]` 清单列出的本集资产并写出完整、可辨识的描述；正文提及不补登记、不在分镜追加资产引用；资产准备可以在视觉 JSON 尚未产生时执行。登记后汇总待生成图片 ID 与数量，并用 `AskUserQuestion` 暂停会话等待用户明确确认；不能只发普通文本“请确认”后结束回合，也不得将确认前工作派给子智能体。确认前不入队。得到确认后在当前会话调用 `mcp__arcreel__generate_assets({"episode_id": N})`，等待批次终态并按逐 ID 结果处理失败。全部确认的本批图片完成后刷新计划、汇报并结束会话。等待确认时保持同一 session_id，用户确认后继续，不要结束或新建会话。
 刷新后的 `generate_asset_sheets` 独立动作也使用同一确认、等待和完成条件；不得因计划 `requires_confirmation: false` 自动生成。
 `plan_short_drama_storyboards`：调 `mcp__arcreel__plan_short_drama_storyboards({"episode_id": N})`。
 服务端按代码确定性切分结构，不调用文本模型；新分镜默认全量，部分重切传 `regenerate_scene_ids`，全量重切传 `force_regenerate=true`。

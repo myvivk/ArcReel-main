@@ -36,6 +36,7 @@ from lib.agent.profile_manifest import VALID_CONTENT_MODES
 from lib.i18n import DEFAULT_LOCALE
 from lib.infra.api_errors import ApiError
 from lib.infra.data_root_layout import DataRootLayout
+from lib.plugins.registry import PluginRegistry
 from lib.project.project_manager import ProjectManager
 from server.agent_runtime.event_log import (
     EventLogService,
@@ -424,27 +425,21 @@ class AssistantService:
         ``.claude/skills`` 下物化为真实目录且含 ``SKILL.md``（sync 负责复制，content_mode
         变体在 sync 时落为 SKILL.md）。任一不达标即视为物化失败。
         """
-        profile_skills = agent_profile_dir() / ".claude" / "skills"
-        if not profile_skills.is_dir():
-            raise SkillNotReadyError(
-                missing_skills=[],
-                reason="agent_runtime_profile/.claude/skills 不存在（镜像未携带或 volume 未挂载）",
-            )
-        try:
-            declared = sorted(d.name for d in profile_skills.iterdir() if d.is_dir())
-        except OSError as exc:
-            raise SkillNotReadyError(missing_skills=[], reason=f"读取 profile 技能目录失败: {exc}") from exc
-
-        if not declared:
-            raise SkillNotReadyError(missing_skills=[], reason="agent_runtime_profile 未声明任何技能")
-
-        project_skills = self.pm.get_project_path(project_name) / ".claude" / "skills"
+        profile_skills = agent_profile_dir() / ".claude/skills"
+        if not profile_skills.is_dir() or not any(path.is_dir() for path in profile_skills.iterdir()):
+            raise SkillNotReadyError(missing_skills=[], reason="Runtime profile skills are missing")
+        registry = PluginRegistry(DataRootLayout(self.pm.data_root))
+        state = registry.state()
+        project_path = self.pm.get_project_path(project_name)
         missing = []
-        for name in declared:
-            skill_dir = project_skills / name
-            # is_dir() 对 /dev/null 等设备节点返回 False；SKILL.md 缺失也视为不完整
-            if not skill_dir.is_dir() or not (skill_dir / "SKILL.md").is_file():
-                missing.append(name)
+        for plugin_id, entry in state.entries.items():
+            if registry.reason(state, plugin_id, project_name, "agent"):
+                continue
+            missing.extend(
+                skill.name
+                for skill in entry.manifest.skills
+                if not (project_path / ".claude/skills" / skill.name / "SKILL.md").is_file()
+            )
         if missing:
             raise SkillNotReadyError(
                 missing_skills=missing,
@@ -1059,7 +1054,11 @@ class AssistantService:
             self.pm.get_project_path(project_name)
 
         source_roots = {
-            "agent": agent_profile_dir() / ".claude" / "skills",
+            "agent": (
+                self.pm.get_project_path(project_name) / ".claude/skills"
+                if project_name
+                else agent_profile_dir() / ".claude/skills"
+            ),
         }
 
         skills: list[dict[str, str]] = []
@@ -1075,6 +1074,18 @@ class AssistantService:
 
             for skill_dir in directories:
                 if not skill_dir.is_dir():
+                    continue
+                registry = PluginRegistry(DataRootLayout(self.pm.data_root))
+                state = registry.state()
+                owner = next(
+                    (
+                        key
+                        for key, entry in state.entries.items()
+                        if any(skill.name == skill_dir.name for skill in entry.manifest.skills)
+                    ),
+                    None,
+                )
+                if owner and registry.reason(state, owner, project_name, "agent"):
                     continue
                 skill_file = self._resolve_skill_entry_file(skill_dir)
                 if skill_file is None:

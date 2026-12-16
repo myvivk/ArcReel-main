@@ -13,6 +13,8 @@ from pathlib import Path
 from lib.agent.agent_profile import agent_profile_dir
 from lib.infra.path_safety import safe_join
 from lib.infra.run_trace import record_skill_load
+from lib.plugins.input_scope import plugin_input_scope
+from lib.plugins.registry import require_skill
 
 #: 项目内默认 skill 的相对路径。与 agent profile 的物化路径保持一致。
 SKILL_REL_PATH = ".claude/skills/generate-script/references/writing-rules.md"
@@ -137,21 +139,22 @@ def read_default_prompt_authoring_skill_at(rel_path: str) -> str | None:
 
 def _read_skill_file(project_dir: Path, rel_path: str, *, seed: bool) -> str:
     """读取项目内的一份 skill；缺失时从内置 profile 的同名文件播种一次。"""
-
-    path = safe_join(project_dir, rel_path)
-    try:
-        if not path.is_file():
-            if not seed:
-                raise PromptAuthoringSkillMissing(f"项目还没有配置分镜提示词编写 skill：{path}")
-            default = safe_join(agent_profile_dir(), rel_path)
-            if not default.is_file():
-                raise PromptAuthoringSkillMissing(f"项目与内置 profile 都没有分镜提示词编写 skill；请创建 {path}")
-            _atomic_write(path, default.read_text(encoding="utf-8-sig"))
-    except PromptAuthoringSkillError:
-        raise
-    except (OSError, UnicodeError) as exc:
-        raise PromptAuthoringSkillError(f"初始化分镜提示词编写 skill 失败：{path}：{exc}") from exc
-    return _read_text(path)
+    with plugin_input_scope(project_dir):
+        require_skill(project_dir, "generate-script")
+        path = safe_join(project_dir, rel_path)
+        try:
+            if not path.is_file():
+                if not seed:
+                    raise PromptAuthoringSkillMissing(f"项目还没有配置分镜提示词编写 skill：{path}")
+                default = safe_join(agent_profile_dir(), rel_path)
+                if not default.is_file():
+                    raise PromptAuthoringSkillMissing(f"项目与内置 profile 都没有分镜提示词编写 skill；请创建 {path}")
+                _atomic_write(path, default.read_text(encoding="utf-8-sig"))
+        except PromptAuthoringSkillError:
+            raise
+        except (OSError, UnicodeError) as exc:
+            raise PromptAuthoringSkillError(f"初始化分镜提示词编写 skill 失败：{path}：{exc}") from exc
+        return _read_text(path)
 
 
 def read_prompt_authoring_skill(project_dir: Path, *, seed: bool = True) -> str:
@@ -279,6 +282,7 @@ def save_prompt_authoring_skill(project_dir: Path, text: str, *, rel_path: str =
         raise PromptAuthoringSkillEmpty("分镜提示词编写 skill 不能为空")
     if len(cleaned) > MAX_SKILL_CHARS:
         raise PromptAuthoringSkillError(f"分镜提示词编写 skill 超过 {MAX_SKILL_CHARS} 字（{len(cleaned)} 字）")
+    require_skill(project_dir, "generate-script")
     path = safe_join(project_dir, rel_path)
     try:
         _atomic_write(path, cleaned + "\n")

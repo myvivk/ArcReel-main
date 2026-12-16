@@ -34,6 +34,7 @@ import { AccessTokensSection } from "./settings/agent-access/AccessTokensSection
 import { ExternalAgentSection } from "./settings/agent-access/ExternalAgentSection";
 import { ConfigIssueNotice } from "./settings/ConfigIssueNotice";
 import { EndpointsSection } from "./settings/endpoints/EndpointsSection";
+import { PluginCenter } from "./settings/plugins/PluginCenter";
 import { GeneralSection } from "./settings/GeneralSection";
 import { MarketSection } from "./settings/market/MarketSection";
 import { MediaModelSection } from "./settings/MediaModelSection";
@@ -46,6 +47,7 @@ interface SectionDef {
 }
 
 const SECTIONS: Record<SettingsSection, SectionDef> = {
+  plugins: { labelKey: "dashboard:plugins_title", icon: Plug, tier: "full" },
   providers: { labelKey: "dashboard:providers", icon: Plug, tier: "bleed" },
   "default-models": { labelKey: "dashboard:settings_default_models", icon: Film, tier: "constrained" },
   endpoints: { labelKey: "dashboard:ce_section_title", icon: Waypoints, tier: "bleed" },
@@ -66,7 +68,7 @@ const SECTION_GROUPS: { id: string; labelKey?: string; sections: SettingsSection
   {
     id: "agent",
     labelKey: "dashboard:settings_group_agent",
-    sections: ["arcreel-agent", "agent-memory", "external-agent", "access-tokens"],
+    sections: ["arcreel-agent", "plugins", "agent-memory", "external-agent", "access-tokens"],
   },
   { id: "standalone", sections: ["market", "usage"] },
   { id: "system", labelKey: "dashboard:settings_group_system", sections: ["general", "prompt-templates", "about"] },
@@ -143,6 +145,8 @@ export function SystemConfigPage() {
 
 function SectionContent({ section }: { section: SettingsSection }) {
   switch (section) {
+    case "plugins":
+      return <PluginCenter />;
     case "providers":
       return <ProviderSection />;
     case "default-models":

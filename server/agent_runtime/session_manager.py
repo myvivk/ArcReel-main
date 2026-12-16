@@ -21,6 +21,7 @@ from lib.infra.data_root_layout import DataRootLayout
 from lib.infra.logging_utils import redact_diagnostic_text
 from lib.infra.path_safety import PathTraversalError, safe_join
 from lib.infra.run_trace import RunTraceEvent
+from lib.plugins.registry import PluginRegistry
 from server.agent_runtime.agent_access_policy import AgentAccessPolicy
 from server.agent_runtime.entry_pipeline import SessionEntryPipeline
 from server.agent_runtime.event_log import (
@@ -307,6 +308,7 @@ class ManagedSession:
     # 用量记账的 prompt：本轮 result 之前被接纳的消息并入同一轮，依次追加；result 之后被接纳的消息开新一轮。
     last_user_prompt: str = ""
     turn_usage_recorded: bool = True
+    plugin_revision: int = 0
     assistant_model: str = ""
     interrupt_requested: bool = False
     last_activity: float | None = None  # updated on every send/receive
@@ -906,6 +908,7 @@ class SessionManager:
             status="running",
             project_name=project_name,
             assistant_model=assistant_model,
+            plugin_revision=int((getattr(options, "env", None) or {}).get("ARCREEL_PLUGIN_REVISION", "0")),
         )
         if user_entry is not None:
             managed.pending_initial_user_entry = {"entry": user_entry, "client_key": client_key}
@@ -1202,7 +1205,9 @@ class SessionManager:
         """
         cached = self.sessions.get(session_id)
         if cached is not None and session_id not in self._disconnecting and not cached.actor_exited:
-            return cached
+            revision = await asyncio.to_thread(lambda: PluginRegistry(self.layout).state().revision)
+            if cached.plugin_revision == revision or cached.status == "running" or cached.queued_messages:
+                return cached
 
         while True:
             # Per-session lock prevents concurrent connect() for the same session_id.
@@ -1242,7 +1247,11 @@ class SessionManager:
                 await eviction.wait()
                 continue
             if not cached.actor_exited:
-                return cached, None
+                revision = await asyncio.to_thread(lambda: PluginRegistry(self.layout).state().revision)
+                if cached.plugin_revision == revision or cached.status == "running" or cached.queued_messages:
+                    return cached, None
+                await self._evict_one(cached)
+                continue
             if cached._process_task is not None and not cached._process_task.done():
                 # 退出通知把排队消息转为「未发送」、把会话落为终态，取走排队消息要排在它之后
                 await asyncio.wait({cached._process_task})
@@ -1309,6 +1318,7 @@ class SessionManager:
             status=resumed_status,
             project_name=meta.project_name,
             assistant_model=assistant_model,
+            plugin_revision=int((getattr(options, "env", None) or {}).get("ARCREEL_PLUGIN_REVISION", "0")),
             resolved_sdk_id=meta.id,  # 标记为已注册，防止重复创建 DB 记录
             channel=self._session_channel(meta.id),
         )

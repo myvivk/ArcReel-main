@@ -18,6 +18,8 @@ from pathlib import Path
 from lib.agent.agent_profile import agent_profile_dir
 from lib.infra.path_safety import safe_join
 from lib.infra.run_trace import record_skill_load
+from lib.plugins.input_scope import plugin_input_scope
+from lib.plugins.registry import require_skill
 
 #: 项目内 skill 的相对路径。与 agent profile 的物化路径保持一致。
 SKILL_REL_PATH = ".claude/skills/rewrite-source-episode/references/writing-rules.md"
@@ -107,21 +109,22 @@ def read_script_rewrite_skill(project_dir: Path, *, seed: bool = True) -> str:
 
     ``seed=False`` 时只读，不创建文件（用于预览/诊断）。
     """
-
-    path = skill_path(project_dir)
-    try:
-        if not path.is_file():
-            if not seed:
-                raise ScriptRewriteSkillMissing(f"项目还没有配置原文改剧本 skill：{path}")
-            default = default_skill_path()
-            if not default.is_file():
-                raise ScriptRewriteSkillMissing(f"项目与内置 profile 都没有原文改剧本 skill；请创建 {path}")
-            _atomic_write(path, default.read_text(encoding="utf-8-sig"))
-    except ScriptRewriteSkillError:
-        raise
-    except (OSError, UnicodeError) as exc:
-        raise ScriptRewriteSkillError(f"初始化原文改剧本 skill 失败：{path}：{exc}") from exc
-    return _read_text(path)
+    with plugin_input_scope(project_dir):
+        require_skill(project_dir, "rewrite-source-episode")
+        path = skill_path(project_dir)
+        try:
+            if not path.is_file():
+                if not seed:
+                    raise ScriptRewriteSkillMissing(f"项目还没有配置原文改剧本 skill：{path}")
+                default = default_skill_path()
+                if not default.is_file():
+                    raise ScriptRewriteSkillMissing(f"项目与内置 profile 都没有原文改剧本 skill；请创建 {path}")
+                _atomic_write(path, default.read_text(encoding="utf-8-sig"))
+        except ScriptRewriteSkillError:
+            raise
+        except (OSError, UnicodeError) as exc:
+            raise ScriptRewriteSkillError(f"初始化原文改剧本 skill 失败：{path}：{exc}") from exc
+        return _read_text(path)
 
 
 def save_script_rewrite_skill(project_dir: Path, text: str) -> str:
@@ -132,6 +135,7 @@ def save_script_rewrite_skill(project_dir: Path, text: str) -> str:
         raise ScriptRewriteSkillEmpty("原文改剧本 skill 不能为空")
     if len(cleaned) > MAX_SKILL_CHARS:
         raise ScriptRewriteSkillError(f"原文改剧本 skill 超过 {MAX_SKILL_CHARS} 字（{len(cleaned)} 字）")
+    require_skill(project_dir, "rewrite-source-episode")
     path = skill_path(project_dir)
     try:
         _atomic_write(path, cleaned + "\n")
